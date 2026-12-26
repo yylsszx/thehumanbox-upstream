@@ -1,6 +1,6 @@
 use rand::{Rng, RngExt};
 
-use crate::sim::settlements::buildings::BuildingList;
+use crate::sim::buildings::BuildingList;
 use crate::world::{
     grid::{TrailKind, WorldGrid},
     tiles::Tile,
@@ -25,7 +25,7 @@ const NIGHT_HOME_REACH: f32 = 16.0;
 const CROSSING_PATIENCE: u32 = 8;
 
 const HUNGER_PER_TICK: f32 = 0.0022;
-pub(crate) const THIRST_PER_TICK: f32 = 0.0014;
+const THIRST_PER_TICK: f32 = 0.0014;
 const KNOWN_SOURCE_REACH: f32 = 90.0;
 
 /// A transferred estimate is uncertain: keep the novelty bonus for a locally
@@ -53,6 +53,24 @@ fn survival_relevant_action(
         2160..=2212 => true,
         _ => false,
     }
+}
+
+/// Whether an action is one a dependent lineage may still try on its own:
+/// keep body and trade alive; skip the defiant and the ambitious.
+fn serves_the_bound(action: usize) -> bool {
+    matches!(action, 0..=11 | 17 | 18 | 19 | 107..=116 | 221..=225 | 2160..=2212)
+        || Directive::Trade.aligns(action)
+        || Directive::SeekHelp.aligns(action)
+        || Directive::Rest.aligns(action)
+}
+
+/// Whether an action widens a patron's hold: the trades, the works and the
+/// provisioning a controller leans on.
+fn widens_the_hold(action: usize) -> bool {
+    Directive::Trade.aligns(action)
+        || Directive::Settle.aligns(action)
+        || Directive::Food.aligns(action)
+        || Directive::Water.aligns(action)
 }
 
 fn context_actions(
@@ -155,8 +173,7 @@ fn distancing_step(grid: &WorldGrid, o: &Organism, kin: &[(f32, f32)]) -> Option
 
 impl Organism {
     #[allow(clippy::too_many_arguments)]
-    #[cfg(test)]
-    pub(crate) fn choose_action(
+    pub fn choose_action(
         &self,
         grid: &WorldGrid,
         buildings: &BuildingList,
@@ -188,8 +205,7 @@ impl Organism {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[cfg(test)]
-    pub(crate) fn choose_action_with_neighbors(
+    pub fn choose_action_with_neighbors(
         &self,
         grid: &WorldGrid,
         buildings: &BuildingList,
@@ -242,7 +258,7 @@ impl Organism {
         nearby: Option<&[usize]>,
         people: Option<&PeopleIndex>,
         mind: &mut IntentOp,
-        customs: Option<&crate::sim::tribes::customs::Customs>,
+        customs: Option<&crate::sim::agents::customs::Customs>,
     ) -> (usize, Option<String>) {
         // Use the tick's spatial index for bounded local checks, retaining the
         // full population for long-distance partners, friends, and kin.
@@ -270,10 +286,6 @@ impl Organism {
         let (ix, iy) = (self.x as i32, self.y as i32);
         let tile = grid.get(ix, iy);
         let mut thought: Option<String> = None;
-        let at_the_water = |(x, y): (i32, i32)| match grid.get(x, y) {
-            Tile::Ice => "breaking the ice to drink",
-            _ => "drinking at the water's edge",
-        };
         macro_rules! set_thought {
             ($t:expr) => {
                 thought = Some($t.to_string());
@@ -281,7 +293,7 @@ impl Organism {
         }
         let activity = self.routine.map(|r| (r, r.activity_at(tick % DAY)));
         let duty_place = activity.and_then(|(_, a)| {
-            use crate::sim::people::routine::Activity;
+            use crate::sim::agents::routine::Activity;
             matches!(
                 a,
                 Activity::Work | Activity::School | Activity::Gather | Activity::Festival
@@ -345,7 +357,7 @@ impl Organism {
             }};
         }
 
-        if tile == Tile::Water && self.hydration < 0.95 && self.drinks_here(grid).is_some() {
+        if tile == Tile::Water && self.hydration < 0.95 {
             set_thought!("drinking");
             return (9, thought);
         }
@@ -364,7 +376,7 @@ impl Organism {
             !deep && route.steps.len() > route.next && self.water_ticks <= CROSSING_PATIENCE
         };
         // Someone who saw a drowning gets out of the water sooner.
-        let water_wary = self.knowledge.lessons().heeds(Lesson::Water);
+        let water_wary = self.lessons.heeds(Lesson::Water);
         if grid.is_wet(tile, ix, iy)
             && !crossing
             && ((deep && self.hydration >= 0.75 - 0.35 * water_wary)
@@ -384,12 +396,11 @@ impl Organism {
         }
 
         // Fear makes people keep further from fire, and so does having seen someone burn.
-        let flee_r =
-            (2.0 + 2.0 * self.traits.fear + 2.0 * self.knowledge.lessons().heeds(Lesson::Fire)) as i32;
+        let flee_r = (2.0 + 2.0 * self.traits.fear + 2.0 * self.lessons.heeds(Lesson::Fire)) as i32;
         let fire_tile = self.nearest_visible(grid, Tile::Fire, flee_r);
         // By night a fire is for warmth, unless they have seen someone burn.
-        let fire_dangerous = tile == Tile::Fire
-            || (fire_tile.is_some() && (!night || self.knowledge.lessons().heeds(Lesson::Fire) > 0.0));
+        let fire_dangerous =
+            tile == Tile::Fire || (fire_tile.is_some() && (!night || self.lessons.heeds(Lesson::Fire) > 0.0));
         let critical = self.energy < 0.2 || self.hydration < 0.2;
         // Heat hurts only on the fire itself. A hungry person turns back from a
         // fire's ring only when standing on the fire: turning back at the edge of
@@ -398,7 +409,7 @@ impl Organism {
         if !critical && fire_dangerous && (tile == Tile::Fire || !hungry) {
             set_thought!("heat dangerous");
             if let Some((fx, fy)) = fire_tile {
-                if !night || self.knowledge.lessons().heeds(Lesson::Fire) > 0.0 {
+                if !night || self.lessons.heeds(Lesson::Fire) > 0.0 {
                     let tdx = ix - fx;
                     let tdy = iy - fy;
                     return (self.toward((ix + tdx * 3, iy + tdy * 3), grid), thought);
@@ -408,12 +419,12 @@ impl Organism {
         }
 
         // Resume distancing once the food and water searches below are satisfied.
-        if self.sickness.infection() > 0.30 && !hungry && self.hydration >= 0.38 {
+        if self.infection > 0.30 && !hungry && self.hydration >= 0.38 {
             let healthy_kin_nearby: Vec<(f32, f32)> = nearby_people()
                 .filter(|o| {
                     !std::ptr::eq(*o, self)
                         && o.alive
-                        && o.sickness.infection() < 0.10
+                        && o.infection < 0.10
                         && o.lineage_id == self.lineage_id
                 })
                 .filter(|o| (o.x - self.x).abs() + (o.y - self.y).abs() <= 4.0)
@@ -492,9 +503,13 @@ impl Organism {
             };
             // At the bank: kneel and drink. Wading in for it left people dying of
             // thirst a step from deep water they would not step into.
+            if grid.water_beside(ix, iy).is_some() {
+                set_thought!("drinking at the water's edge");
+                return (9, thought);
+            }
             // In winter the lake freezes over; they break the ice.
-            if let Some(source) = self.drinks_here(grid) {
-                set_thought!(at_the_water(source));
+            if grid.ice_beside(ix, iy).is_some() {
+                set_thought!("breaking the ice to drink");
                 return (9, thought);
             }
             // Open water and frozen water are one source. Looked for as two kinds, the goal flipped
@@ -502,13 +517,7 @@ impl Organism {
             // so people paced between two tiles beside a frozen lake until they died of thirst.
             let open = self.nearest_visible(grid, Tile::Water, scan_r);
             let frozen = self.nearest_visible(grid, Tile::Ice, scan_r);
-            let clean = grid.has_foul_water().then(|| self.clean_water(grid)).flatten();
             let nearest = match (open, frozen) {
-                _ if clean.is_some() => clean.map(|t| match grid.get(t.0, t.1) {
-                    Tile::Water => (t, "moving to water"),
-                    Tile::Ice => (t, "heading for the frozen water"),
-                    _ => (t, "moving to known water"),
-                }),
                 (Some(w), Some(i)) => {
                     if i.0.abs_diff(ix) + i.1.abs_diff(iy) < w.0.abs_diff(ix) + w.1.abs_diff(iy) {
                         Some((i, "heading for the frozen water"))
@@ -525,15 +534,15 @@ impl Organism {
                 return (self.toward(v, grid), thought);
             }
             let urgency = (0.38 - self.hydration) / 0.38;
-            let known = self.known_water(grid, &self.danger_memory, urgency, |t| {
-                !self.route.borrow().recently_blocked(t)
-            });
-            // A cairn is nearer help than water remembered a long way off.
-            if let Some(way) = self.cairn_before(known) {
-                set_thought!("following the cairns");
-                return (self.toward(way, grid), thought);
-            }
-            if let Some(t) = known {
+            if let Some(t) = Self::best_remembered_with_danger(
+                &self.water_memory,
+                self.x,
+                self.y,
+                &self.danger_memory,
+                urgency,
+            )
+            .filter(|&t| !self.route.borrow().recently_blocked(t))
+            {
                 set_thought!("moving to known water");
                 return (self.toward(t, grid), thought);
             }
@@ -614,10 +623,10 @@ impl Organism {
             // When nearly exhausted, try a nearby root patch before pursuing
             // hearsay or an old trail. Digging still has to succeed normally.
             if self.energy < 0.12
-                && self.belongings.food() == 0
+                && self.inv_food == 0
                 && !self.has_tool("winter_provisions")
                 && on_land
-                && self.travel.mounted_vehicle().is_none()
+                && self.mounted_vehicle.is_none()
             {
                 let safe_grass = |x, y| {
                     grid.get(x, y) == Tile::Grass
@@ -643,20 +652,14 @@ impl Organism {
             let urgency = (0.42 - self.energy) / 0.42;
             // Each rejected crossing is excluded by `open` on the next try.
             for _ in 0..3 {
-                let known = Self::best_remembered_where(
+                let Some(site) = Self::best_remembered_where(
                     &self.food_memory,
                     self.x,
                     self.y,
                     &self.danger_memory,
                     urgency,
                     open,
-                );
-                let way = self.cairn_before(known).filter(|&way| open(way));
-                if let Some(action) = way.and_then(step_dry) {
-                    set_thought!("following the cairns");
-                    return (action, thought);
-                }
-                let Some(site) = known else {
+                ) else {
                     break;
                 };
                 if let Some(action) = step_dry(site) {
@@ -729,7 +732,7 @@ impl Organism {
             tick < journey.expires_at && (journey.target.0 - ix).abs().max((journey.target.1 - iy).abs()) > 2
         });
 
-        // A stint of everyday work (`sim::people::daily_work`): walk out to
+        // A stint of everyday work (`sim::agents::daily_work`): walk out to
         // the spot, then do the work there until the stint ends.
         if let Some(plan) = self
             .work
@@ -751,7 +754,7 @@ impl Organism {
             needs_easy
                 && !fire_dangerous
                 && !journeying
-                && !(self.belongings.load() > 0 && self.belongings.load_type() != 2)
+                && !(self.carrying > 0 && self.carrying_type != 2)
                 && weather_kind < 2
                 && self.fear_level < 0.65
                 && !self
@@ -760,7 +763,7 @@ impl Organism {
                     .settles(p, (p.0 - ix).abs().max((p.1 - iy).abs()), 3)
                 && !self.route.borrow().recently_blocked(p)
         }) {
-            use crate::sim::people::routine::Activity;
+            use crate::sim::agents::routine::Activity;
             let label = match activity.map(|(_, a)| a) {
                 Some(Activity::School) => "going to school",
                 Some(Activity::Gather) => "going to the evening gathering",
@@ -782,9 +785,9 @@ impl Organism {
             && dusk_in <= 60
             && ix.abs_diff(home_tx).max(iy.abs_diff(home_ty)) as u64 > dusk_in
             && dist_home >= NIGHT_HOME_REACH
-            && self.belongings.food() == 0
+            && self.inv_food == 0
             && !self.has_tool("winter_provisions")
-            && crate::sim::people::routine::season_of(tick) == 2
+            && crate::sim::agents::routine::season_of(tick) == 2
         {
             let radius = dusk_in.min(16) as i32;
             if let Some(site) = self.find_shelter_where(grid, buildings, radius, |(x, y)| {
@@ -845,7 +848,7 @@ impl Organism {
                 .route
                 .borrow()
                 .recently_blocked((self.home_x as i32, self.home_y as i32));
-            if self.belongings.load() > 0 && self.belongings.load_type() != 2 && !home_unreachable {
+            if self.carrying > 0 && self.carrying_type != 2 && !home_unreachable {
                 if at_home_zone {
                     let hx = self.home_x as i32;
                     let hy = self.home_y as i32;
@@ -872,7 +875,7 @@ impl Organism {
                     );
                 }
             }
-            if self.belongings.load() == 0
+            if self.carrying == 0
                 && !journeying
                 && !in_shelter
                 && self.energy > 0.55
@@ -892,7 +895,7 @@ impl Organism {
                 }
             }
             // Someone who saw a death by hunger eats sooner and goes further for it.
-            let hunger_wary = self.knowledge.lessons().heeds(Lesson::Hunger);
+            let hunger_wary = self.lessons.heeds(Lesson::Hunger);
             if self.energy < 0.78 + 0.12 * hunger_wary && self.energy > 0.42 {
                 if let Some(v) = self.nearest_visible(grid, Tile::Food, 8) {
                     let dist = (v.0 - ix).abs() + (v.1 - iy).abs();
@@ -902,15 +905,17 @@ impl Organism {
                 }
             }
             // And one who saw a death by thirst drinks sooner and goes further for it.
-            let thirst_wary = self.knowledge.lessons().heeds(Lesson::Thirst);
+            let thirst_wary = self.lessons.heeds(Lesson::Thirst);
             if self.hydration < 0.82 + 0.1 * thirst_wary && self.hydration > 0.45 {
-                if let Some(source) = self.drinks_here(grid) {
-                    set_thought!(at_the_water(source));
+                if grid.water_beside(ix, iy).is_some() {
+                    set_thought!("drinking at the water's edge");
                     return (9, thought);
                 }
-                let look = 6 + (2.0 * thirst_wary) as i32;
-                let clean = |(x, y): (i32, i32)| !grid.looks_foul(x, y);
-                if let Some(v) = self.nearest_visible_where(grid, Tile::Water, look, clean) {
+                if grid.ice_beside(ix, iy).is_some() {
+                    set_thought!("breaking the ice to drink");
+                    return (9, thought);
+                }
+                if let Some(v) = self.nearest_visible(grid, Tile::Water, 6 + (2.0 * thirst_wary) as i32) {
                     let dist = (v.0 - ix).abs() + (v.1 - iy).abs();
                     if dist <= 4 + (2.0 * thirst_wary) as i32 {
                         go!(Purpose::Water, v, 1, Some(9), "topping up water");
@@ -922,16 +927,19 @@ impl Organism {
                 let in_time = |left: f32, t: (i32, i32)| left < away(t) * 1.5 + 30.0;
                 let thirsty_in = ((self.hydration - 0.38) / THIRST_PER_TICK).max(0.0);
                 let hungry_in = ((self.energy - 0.42) / HUNGER_PER_TICK).max(0.0);
-                if self.belongings.water() == 0
+                if self.inv_water == 0
                     && self.hydration < 0.75
                     && self.nearest_visible(grid, Tile::Water, 6).is_none()
                 {
-                    let known = self.known_water(grid, &self.danger_memory, 0.3, |t| {
-                        away(t) <= KNOWN_SOURCE_REACH
-                            && in_time(thirsty_in, t)
-                            && !self.route.borrow().recently_blocked(t)
-                    });
-                    if let Some(t) = known {
+                    let known = Self::best_remembered_with_danger(
+                        &self.water_memory,
+                        self.x,
+                        self.y,
+                        &self.danger_memory,
+                        0.3,
+                    )
+                    .filter(|&t| away(t) <= KNOWN_SOURCE_REACH && in_time(thirsty_in, t));
+                    if let Some(t) = known.filter(|&t| !self.route.borrow().recently_blocked(t)) {
                         go!(
                             Purpose::Water,
                             t,
@@ -941,7 +949,7 @@ impl Organism {
                         );
                     }
                 }
-                if self.belongings.food() == 0
+                if self.inv_food == 0
                     && self.energy < 0.75
                     && self.nearest_visible(grid, Tile::Food, 8).is_none()
                 {
@@ -959,12 +967,12 @@ impl Organism {
                     }
                 }
             }
-            let has_blade = self.knowledge.discoveries().has(Hot::StoneTools)
-                || self.knowledge.discoveries().has(Hot::Axe)
-                || self.knowledge.discoveries().has(Hot::ToolMaking);
+            let has_blade = self.discoveries.has(Hot::StoneTools)
+                || self.discoveries.has(Hot::Axe)
+                || self.discoveries.has(Hot::ToolMaking);
             if has_blade
                 && !journeying
-                && self.belongings.wood() < 3
+                && self.inv_wood < 3
                 && self.energy > 0.55
                 // Someone hurt felling trees leaves the trees alone for a while;
                 // someone who likes the work goes more often.
@@ -990,7 +998,7 @@ impl Organism {
             let fetching_stone = self.fetch_stone_until > tick;
             if has_blade
                 && !journeying
-                && self.belongings.stone() < if fetching_stone { 4 } else { 2 }
+                && self.inv_stone < if fetching_stone { 4 } else { 2 }
                 && self.energy > 0.55
                 // Dread keeps them from the quarry unless the tribe is waiting on stone.
                 && (fetching_stone || !self.skills.dreads(Skill::Quarrying))
@@ -1019,9 +1027,9 @@ impl Organism {
                     errand!(Purpose::Stone, t, 1, Some(29), "heading to the quarry");
                 }
             }
-            if self.knowledge.discoveries().has(Hot::Forestry)
+            if self.discoveries.has(Hot::Forestry)
                 && !journeying
-                && self.belongings.wood() == 0
+                && self.inv_wood == 0
                 && dist_home < 8.0
                 && self.energy > 0.50
                 && rng.random::<f32>() < 0.08
@@ -1257,10 +1265,7 @@ impl Organism {
         if self.age < 350 {
             let elder_pos: Option<(i32, i32)> = kin_people()
                 .filter(|o| {
-                    !std::ptr::eq(*o, self)
-                        && o.alive
-                        && o.lineage_id == self.lineage_id
-                        && o.office.is_elder()
+                    !std::ptr::eq(*o, self) && o.alive && o.lineage_id == self.lineage_id && o.is_elder
                 })
                 .min_by(|a, b| {
                     let da = (a.x - self.x).abs() + (a.y - self.y).abs();
@@ -1495,8 +1500,7 @@ impl Organism {
                 })
                 .count();
 
-            let fire_adj =
-                self.belongings.water() > 0 && crate::sim::actions::cooking::safe_hearth(grid, ix, iy);
+            let fire_adj = self.inv_water > 0 && crate::sim::actions::cooking::safe_hearth(grid, ix, iy);
 
             if self.hydration <= 0.82 && fire_adj && rng.random::<f32>() < 0.18 {
                 set_thought!("boiling water clean");
@@ -1519,7 +1523,7 @@ impl Organism {
                 return (147, thought);
             }
 
-            if self.belongings.water() > 1
+            if self.inv_water > 1
                 && self.has_tool("dried_herbs")
                 && self.hydration <= 0.82
                 && fire_adj
@@ -1531,9 +1535,9 @@ impl Organism {
                 return (148, thought);
             }
 
-            let has_blade = self.knowledge.discoveries().has(Hot::Knife)
-                || self.knowledge.discoveries().has(Hot::Axe)
-                || self.knowledge.discoveries().has(Hot::Spear);
+            let has_blade = self.discoveries.has(Hot::Knife)
+                || self.discoveries.has(Hot::Axe)
+                || self.discoveries.has(Hot::Spear);
             if has_blade
                 && self.boredom > 0.50
                 && self.near_shelter(grid, buildings)
@@ -1557,13 +1561,13 @@ impl Organism {
                         && o.lineage_id == self.lineage_id
                 })
                 .count();
-            if kin_afraid >= 1 && self.belongings.wood() > 0 && rng.random::<f32>() < 0.10 {
+            if kin_afraid >= 1 && self.inv_wood > 0 && rng.random::<f32>() < 0.10 {
                 set_thought!("lighting a signal fire");
                 return (179, thought);
             }
 
             let far_from_home = (self.x - self.home_x).abs() + (self.y - self.home_y).abs() > 40.0;
-            if far_from_home && self.belongings.stone() > 0 && rng.random::<f32>() < 0.05 {
+            if far_from_home && self.inv_stone > 0 && rng.random::<f32>() < 0.05 {
                 set_thought!("stacking a cairn");
                 return (216, thought);
             }
@@ -1591,16 +1595,12 @@ impl Organism {
                 return (224, thought);
             }
 
-            if self.office.is_elder()
-                && kin_nearby_n >= 1
-                && self.comfort > 0.55
-                && rng.random::<f32>() < 0.06
-            {
+            if self.is_elder && kin_nearby_n >= 1 && self.comfort > 0.55 && rng.random::<f32>() < 0.06 {
                 set_thought!("reciting a proverb");
                 return (135, thought);
             }
 
-            if self.office.is_elder()
+            if self.is_elder
                 && kin_nearby_n == 0
                 && self.sleep_debt > 0.20
                 && self.comfort > 0.40
@@ -1639,11 +1639,7 @@ impl Organism {
             .any(|&(dx, dy)| matches!(grid.get(ix + dx, iy + dy), Tile::Rock | Tile::Mineral));
         let water_near =
             (-2i32..=2).any(|dx| (-2i32..=2).any(|dy| grid.get(ix + dx, iy + dy) == Tile::Water));
-        let shuns_the_water = grid.has_foul_water()
-            && grid.drink_at(ix, iy).is_some_and(|(x, y)| grid.looks_foul(x, y))
-            && self.drinks_here(grid).is_none();
         let workable = |a: usize| match a {
-            9 => !shuns_the_water,
             26 | 29 => rock_beside,
             28 => water_near,
             32 => tile == Tile::Grass,
@@ -1651,7 +1647,7 @@ impl Organism {
         };
         let q_row = self.q_table.get(cached_perception);
         let general_row = generalization_key(cached_perception).and_then(|key| self.q_table.get(&key));
-        let custom_row = crate::sim::adapters::tribes::custom_for(customs, cached_perception);
+        let custom_row = crate::sim::agents::customs::custom_for(customs, cached_perception);
         let active_directive = if tick < self.directive_until {
             self.directive.as_str()
         } else {
@@ -1730,9 +1726,9 @@ impl Organism {
                 .copied()
                 .filter(|&a| match a {
                     8 => on_food,
-                    9 => on_water && !shuns_the_water,
-                    15 => self.belongings.load() > 0 && self.belongings.load_type() != 2,
-                    14 => self.belongings.load() == 0,
+                    9 => on_water,
+                    15 => self.carrying > 0 && self.carrying_type != 2,
+                    14 => self.carrying == 0,
                     // Trying things out never means going back to work that hurt them.
                     _ => workable(a) && !Skill::of_action(a).is_some_and(|s| self.skills.dreads(s)),
                 })
@@ -1760,6 +1756,39 @@ impl Organism {
                     .collect()
             };
             let guided_pool: &[usize] = if directed.is_empty() { pool } else { &directed };
+            // Emergent stratification (see `civ::society::stratification`):
+            // a dependent's trials stay inside the trade-and-comply band —
+            // trying things against the hand that feeds you is a luxury —
+            // while a patron's trials lean towards the trades and works
+            // that widen its hold. The state key's last character says
+            // which side this person stands on.
+            let patron_char = cached_perception.as_bytes().get(21).copied().unwrap_or(b'.');
+            let complying: Vec<usize> = if patron_char == b'd' || patron_char == b'b' {
+                guided_pool
+                    .iter()
+                    .copied()
+                    .filter(|&action| serves_the_bound(action))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let guided_pool: &[usize] = if complying.is_empty() {
+                guided_pool
+            } else {
+                &complying
+            };
+            let widened: Vec<usize> = if patron_char == b'p' || patron_char == b'b' {
+                guided_pool
+                    .iter()
+                    .copied()
+                    .flat_map(|action| {
+                        std::iter::repeat_n(action, if widens_the_hold(action) { 2 } else { 1 })
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let guided_pool: &[usize] = if widened.is_empty() { guided_pool } else { &widened };
 
             // Curious organisms prefer choices they have not tried in this
             // situation. The fallback stays seeded and random, so worlds

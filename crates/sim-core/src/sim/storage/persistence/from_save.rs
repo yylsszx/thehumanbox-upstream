@@ -1,17 +1,4 @@
 use super::*;
-use crate::sim::culture::Culture;
-use crate::sim::divine::Divine;
-use crate::sim::economy::{Economy, Saved};
-use crate::sim::farming::Farming;
-use crate::sim::health::Health;
-use crate::sim::nature::Nature;
-use crate::sim::pace::Pace;
-use crate::sim::people::People;
-use crate::sim::settlements::Settlements;
-use crate::sim::transport::Transport;
-use crate::sim::tribes::Tribes;
-use crate::sim::war::War;
-use crate::sim::wildlife::Wildlife;
 
 impl Simulation {
     pub fn from_save(seed: u64, mut state: SaveState) -> Self {
@@ -101,7 +88,6 @@ impl Simulation {
         };
 
         let save_version = state.version;
-        let gear_is_real = state.gear_is_real;
         let mut organisms: Vec<_> = state
             .organisms
             .into_iter()
@@ -164,7 +150,7 @@ impl Simulation {
         let next_book_id = repaired_next_u32_id(state.next_book_id, state.books.iter().map(|b| b.id));
         let next_farm_id = repaired_next_u32_id(state.next_farm_id, state.farms.iter().map(|f| f.id));
         let mut farms = state.farms;
-        crate::sim::farming::agriculture::deduplicate_farm_plots(&mut farms);
+        crate::sim::agriculture::deduplicate_farm_plots(&mut farms);
         let next_vehicle_id =
             repaired_next_u32_id(state.next_vehicle_id, state.vehicles.iter().map(|v| v.id));
         // Battle IDs currently encode tick and lineages rather than this
@@ -172,7 +158,7 @@ impl Simulation {
         // the eventual numeric-ID migration instead of resetting it to one.
         let next_battle_id = repaired_next_sequence(state.next_battle_id, state.battles.len());
         let mut treaties = state.treaties;
-        crate::sim::war::warfare::consolidate_treaties(&mut treaties, state.tick_count);
+        crate::sim::warfare::consolidate_treaties(&mut treaties, state.tick_count);
         let next_trade_route_id = repaired_next_u32_id(
             state.next_trade_route_id,
             state.trade_routes.iter().map(|route| route.id),
@@ -182,13 +168,28 @@ impl Simulation {
             state.caravans.iter().map(|caravan| caravan.id),
         );
 
-        let (diplomacy, crowns) = state.diplomacy.restore();
-        let (land, migrations, next_migration) = state.land.split();
         let mut sim = Simulation {
             grid,
             physics,
             organisms,
             organism_columns: crate::organism::columns::OrganismColumns::new(),
+            animals: state.animals.into_iter().map(animal_from_save).collect(),
+            game_wariness: state
+                .game_wariness
+                .iter()
+                .map(|&(x, y, w)| ((x, y), w.clamp(0.0, 1.0)))
+                .collect(),
+            carcasses: state
+                .carcasses
+                .into_iter()
+                .map(|c| Carcass {
+                    x: c.x,
+                    y: c.y,
+                    kind: kind_from_code(c.kind),
+                    age: c.age,
+                    picked: c.picked,
+                })
+                .collect(),
             tick_count: state.tick_count,
             population_limit: crate::sim::config::DEFAULT_MAX_POPULATION,
             adaptive_population: false,
@@ -196,14 +197,82 @@ impl Simulation {
                 .events
                 .into_iter()
                 .map(|mut e| {
-                    e.news = crate::sim::nature::world_events::is_news(&e.etype);
+                    e.news = crate::sim::world_events::is_news(&e.etype);
                     e
                 })
                 .collect(),
             history: state.history,
+            drought,
+            weather: WeatherState {
+                kind: state.weather.kind,
+                start_tick: state.weather.start_tick,
+                duration: state.weather.duration,
+                intensity: state.weather.intensity,
+                wet_until: state.weather.wet_until,
+                wind_x: state.weather.wind_x,
+                wind_y: state.weather.wind_y,
+                wind_last_tick: state.weather.wind_last_tick,
+                heat_until: state.weather.heat_until,
+            },
+            flood_tiles: state.flood_tiles,
+            wards: state.wards,
+            fallout: state.fallout,
+            smog: Vec::new(),
+            plantings: state.plantings,
+            prayers: state.prayers,
+            hard_winter: state.hard_winter,
+            hard_winter_ahead: state.hard_winter_ahead,
             story_history: state.story_history.into_iter().collect(),
             pending_memory_flushes: Vec::new(),
+            pending_learning: Vec::new(),
+            choosing_tribes: None,
+            focus_points: state.focus_points,
+            lineage_strategies: state.lineage_strategies,
+            lineage_strategy_objectives: state.lineage_strategy_objectives,
+            lineage_strategy_history: state.lineage_strategy_history.into_iter().collect(),
+            lineage_elders: state.lineage_elders,
             pop_history: state.pop_history.into_iter().collect(),
+            lineage_centroid_history: state
+                .lineage_centroid_history
+                .into_iter()
+                .map(|(k, v)| (k, v.into_iter().collect()))
+                .collect(),
+            lineage_homes: state.lineage_homes,
+            infrastructure_loss_since: state.infrastructure_loss_since,
+            recovery_ceiling: state.recovery_ceiling,
+            labor: state.labor,
+            historical_eras: state.historical_eras,
+            lineage_era_since: state
+                .lineage_eras
+                .keys()
+                .map(|lineage| {
+                    let since = state.lineage_era_since.get(lineage).copied();
+                    (*lineage, since.unwrap_or(state.tick_count))
+                })
+                .collect(),
+            lineage_branches: state
+                .lineage_branches
+                .iter()
+                .filter_map(|(lid, save)| {
+                    let era = state.lineage_eras.get(lid).copied()?;
+                    Some((
+                        *lid,
+                        crate::sim::simulation::era_branches::LineageBranch::from_save(save, era),
+                    ))
+                })
+                .collect(),
+            lineage_eras: state.lineage_eras,
+            lineage_generations_reached: state.lineage_generations_reached,
+            lineage_unrest: state.lineage_unrest,
+            patronage: state.patronage,
+            lineage_minds: state.lineage_minds,
+            lineage_winter_memory: state.lineage_winter_memory,
+            lineage_customs: state.lineage_customs,
+            lineage_war_weariness: state.lineage_war_weariness,
+            lineage_crafts: HashMap::default(),
+            lineage_crafts_ready: false,
+            lineage_crime: state.lineage_crime,
+            lineage_aggregates: HashMap::default(),
             current_era: if state.current_era.is_empty() {
                 "genesis".to_string()
             } else {
@@ -224,170 +293,111 @@ impl Simulation {
                 }
             },
             world_seed: seed,
+            next_animal_id,
+            animal_census: Vec::new(),
+            lineage_names: state.lineage_names,
             rng: state
                 .rng
                 .unwrap_or_else(|| ChaCha8Rng::seed_from_u64(seed ^ state.tick_count)),
             last_immigration_tick: state.last_immigration_tick,
+            cached_tribal_relations: serde_json::Value::Array(vec![]),
+            cached_lineage_sizes: serde_json::Value::Array(vec![]),
+            slow_compute_tick: 0,
+            active_structure_tiles,
+            field_fortifications,
+            settlement_tiers: state.settlement_tiers,
+            territory: state
+                .territory
+                .into_iter()
+                .map(|(lid, tiles)| (lid, tiles.into_iter().map(|[x, y]| (x, y)).collect()))
+                .collect(),
+            tile_owner: crate::hashing::FxHashMap::default(),
+            cached_territory: serde_json::Value::Null,
+            home_spots: Vec::new(),
+            home_spots_ok: false,
+            building_state_revision: 1,
+            serialized_building_state_revision: 0,
+            planting_revision: 1,
+            serialized_planting_revision: 0,
+            serialized_structure: None,
+            serialized_static_tick: 0,
+            settlement_snapshots: std::sync::Mutex::new(None),
+            construction_shift: Default::default(),
+            construction_queue: Vec::new(),
+            buildings: buildings.into(),
+            next_building_id,
+            governments: state.governments,
+            religions,
+            next_religion_id,
+            artworks: state.artworks,
+            next_artwork_id,
+            festivals: state.festivals,
+            next_festival_id,
             action_counts: HashMap::default(),
             decision_counts: HashMap::default(),
+            lessons_watched: 0,
             workshop_hits: HashMap::default(),
+            last_witness_tick: state.last_witness_tick,
+            books: state.books,
+            next_book_id,
+            farms,
+            next_farm_id,
+            vehicles: state.vehicles,
+            next_vehicle_id,
+            ferry_survey: Default::default(),
+            ferry_queues: Default::default(),
+            living: Default::default(),
+            command_report: None,
+            battles: state.battles,
+            next_battle_id,
+            treaties,
+            outbreaks: state.outbreaks,
             milestones_achieved: state.milestones_achieved,
+            lineage_peak_pop: state.lineage_peak_pop,
+            tribe_peril: HashMap::default(),
+            tribe_chronicle: Default::default(),
+            festival_last: HashMap::default(),
+            goals: state.goals,
+            evening_places: Default::default(),
+            calm_towns: None,
+            lod_units: Vec::new(),
+            stride: 1,
+            lod_steps: Vec::new(),
+            turn_dt: 1,
+            lod: true,
+            followed: None,
+            school_places: Default::default(),
+            fallen: state.fallen,
+            revive_cooldown: HashMap::default(),
+            teach_cooldown: HashMap::default(),
+            grave_queue: Vec::new(),
+            cemeteries: HashMap::default(),
+            recent_deaths: HashMap::default(),
+            faith_empty_since: HashMap::default(),
             headlines: state.headlines.into_iter().collect(),
-            animals_about: None,
-            wildlife: Wildlife::from_saved(
-                state.animals.into_iter().map(animal_from_save).collect(),
-                state
-                    .game_wariness
-                    .iter()
-                    .map(|&(x, y, w)| ((x, y), w.clamp(0.0, 1.0)))
-                    .collect(),
-                state
-                    .carcasses
-                    .into_iter()
-                    .map(|c| Carcass {
-                        x: c.x,
-                        y: c.y,
-                        kind: kind_from_code(c.kind),
-                        age: c.age,
-                        picked: c.picked,
-                    })
-                    .collect(),
-                next_animal_id,
-                crate::sim::wildlife::pasture::Pasture::from_save(&state.pasture),
-                state
-                    .wild_gone_since
-                    .iter()
-                    .map(|&(kind, since)| (kind_from_code(kind), since))
-                    .collect(),
-            ),
-            nature: Nature::from_saved(
-                drought,
-                WeatherState {
-                    kind: state.weather.kind,
-                    start_tick: state.weather.start_tick,
-                    duration: state.weather.duration,
-                    intensity: state.weather.intensity,
-                    wet_until: state.weather.wet_until,
-                    wind_x: state.weather.wind_x,
-                    wind_y: state.weather.wind_y,
-                    wind_last_tick: state.weather.wind_last_tick,
-                    heat_until: state.weather.heat_until,
-                },
-                state.flood_tiles,
-                state.fallout,
-                (state.hard_winter, state.hard_winter_ahead),
-                state.waters,
-                state
-                    .water_use
-                    .into_iter()
-                    .map(|entry| ((entry.x, entry.y), entry.count))
-                    .collect(),
-            ),
-            farming: Farming::from_saved(state.plantings, farms, next_farm_id, land, state.cart_grain),
-            settlements: Settlements::from_saved(crate::sim::settlements::Saved {
-                active_structure_tiles,
-                settlement_tiers: state.settlement_tiers,
-                territory: state
-                    .territory
-                    .into_iter()
-                    .map(|(lid, tiles)| (lid, tiles.into_iter().map(|[x, y]| (x, y)).collect()))
-                    .collect(),
-                buildings: buildings.into(),
-                next_building_id,
-                towns: state.towns,
-                next_town_id: state.next_town_id,
-                migrations,
-                next_migration,
-            }),
-            transport: Transport::from_saved(
-                state
-                    .waymarks
-                    .into_iter()
-                    .filter(|mark| crate::world::grid::WorldGrid::in_bounds(mark.x, mark.y))
-                    .take(crate::sim::transport::waymarks::MOST)
-                    .map(|mark| (crate::sim::transport::waymarks::patch((mark.x, mark.y)), mark))
-                    .collect(),
-                state.vehicles,
-                next_vehicle_id,
-                state.village_roads,
-                state.rail_lines,
-                state.rail_remnants,
-                state.road_net,
-            ),
-            economy: Economy::from_saved(Saved {
-                labor: state.labor,
-                trades: state.trades.into_iter().collect(),
-                trade_routes: state.trade_routes,
-                caravans: state.caravans,
-                next_trade_route_id,
-                next_caravan_id,
-                trade_income: state.trade_income,
-                trade_barter: state.trade_barter,
-                specialties: state.specialties,
-            }),
-            war: War::from_saved(
-                state.lineage_war_weariness,
-                field_fortifications,
-                state.battles,
-                next_battle_id,
-                treaties,
-                diplomacy,
-            ),
-            tribes: Tribes::restore(crate::sim::tribes::SavedTribes {
-                crowns,
-                lineage_strategies: state.lineage_strategies,
-                lineage_strategy_objectives: state.lineage_strategy_objectives,
-                lineage_strategy_history: state.lineage_strategy_history.into_iter().collect(),
-                lineage_elders: state.lineage_elders,
-                lineage_centroid_history: state
-                    .lineage_centroid_history
-                    .into_iter()
-                    .map(|(k, v)| (k, v.into_iter().collect()))
-                    .collect(),
-                lineage_homes: state.lineage_homes,
-                infrastructure_loss_since: state.infrastructure_loss_since,
-                recovery_ceiling: state.recovery_ceiling,
-                historical_eras: state.historical_eras,
-                lineage_era_since: state
-                    .lineage_eras
-                    .keys()
-                    .map(|lineage| {
-                        let since = state.lineage_era_since.get(lineage).copied();
-                        (*lineage, since.unwrap_or(state.tick_count))
-                    })
-                    .collect(),
-                lineage_branches: state
-                    .lineage_branches
-                    .iter()
-                    .filter_map(|(lid, save)| {
-                        let era = state.lineage_eras.get(lid).copied()?;
-                        Some((
-                            *lid,
-                            crate::sim::tribes::era_branches::LineageBranch::from_save(save, era),
-                        ))
-                    })
-                    .collect(),
-                lineage_eras: state.lineage_eras,
-                lineage_generations_reached: state.lineage_generations_reached,
-                lineage_unrest: state.lineage_unrest,
-                lineage_winter_memory: state.lineage_winter_memory,
-                lineage_customs: state.lineage_customs,
-                lineage_crime: state.lineage_crime,
-                lineage_names: state.lineage_names,
-                governments: state.governments,
-                lineage_peak_pop: state.lineage_peak_pop,
-            }),
-            culture: Culture::from_saved(
-                (religions, next_religion_id),
-                (state.artworks, next_artwork_id),
-                (state.festivals, next_festival_id),
-                (state.books, next_book_id),
-            ),
-            divine: Divine::from_saved(state.wards, state.prayers, state.goals, state.world_mods),
-            health: Health::from_saved(state.outbreaks),
-            people: People::from_saved(state.fallen, state.last_witness_tick),
-            pace: Pace::from_saved(state.focus_points),
-            wire: Default::default(),
+            trades: state.trades.into_iter().collect(),
+            trade_routes: state.trade_routes,
+            village_roads: state.village_roads,
+            rail_lines: state.rail_lines,
+            rail_remnants: state.rail_remnants,
+            road_net: state.road_net,
+            land: state.land,
+            diplomacy: state.diplomacy,
+            cart_grain: state.cart_grain,
+            towns: state.towns,
+            next_town_id: state.next_town_id,
+            world_mods: state.world_mods,
+            caravans: state.caravans,
+            next_trade_route_id,
+            next_caravan_id,
+            trade_income: state.trade_income,
+            trade_barter: state.trade_barter,
+            specialties: state.specialties,
+            water_use: state
+                .water_use
+                .into_iter()
+                .map(|entry| ((entry.x, entry.y), entry.count))
+                .collect(),
         };
         // The save format only stores the forward map; rebuild the
         // inverse map after the struct exists. Last claim in the
@@ -396,47 +406,76 @@ impl Simulation {
         // call refreshes it deterministically).
         {
             let mut owner = crate::hashing::FxHashMap::default();
-            for (lid, tiles) in sim.settlements.territory().iter() {
+            for (lid, tiles) in sim.territory.iter() {
                 for &p in tiles {
                     owner.insert(p, *lid);
                 }
             }
-            *sim.settlements.tile_owner_mut() = owner;
-        }
-        if !gear_is_real {
-            sim.outfit_everyone();
+            sim.tile_owner = owner;
         }
         sim.grid.enforce_ocean_border();
-        let fouled = sim.nature.take_fouled();
-        sim.set_fouled(fouled);
         sim.relocate_edge_squatters();
-        sim.release_the_parted();
         // Strategy guidance existed before campaign objectives. Upgrade active
         // legacy guidance in-place so an imported local world immediately
         // gains a real target instead of displaying 0/0 forever.
         let living_lineages: crate::hashing::FxHashSet<String> = sim
             .organisms
             .iter()
-            .filter(|organism| organism.alive || crate::sim::people::growth::is_pending_birth(organism))
+            .filter(|organism| organism.alive || crate::sim::agents::growth::is_pending_birth(organism))
             .map(|organism| organism.lineage_id.to_string())
             .collect();
         let loaded_tick = sim.tick_count;
-        let legacy_objectives = sim.tribes.repair_plans(loaded_tick, &living_lineages);
+        sim.lineage_strategies
+            .retain(|lineage_id, (strategy, expires_tick)| {
+                matches!(
+                    strategy.as_str(),
+                    "hunt" | "explore" | "settle" | "trade" | "defend"
+                ) && *expires_tick > loaded_tick
+                    && living_lineages.contains(lineage_id)
+            });
+        let legacy_objectives: Vec<(String, String, u64)> = sim
+            .lineage_strategies
+            .iter()
+            .filter(|(lineage_id, (strategy, _))| {
+                sim.lineage_strategy_objectives
+                    .get(*lineage_id)
+                    .is_none_or(|objective| objective.strategy != strategy.as_str() || objective.target == 0)
+            })
+            .map(|(lineage_id, (strategy, expires_tick))| {
+                (lineage_id.clone(), strategy.clone(), *expires_tick)
+            })
+            .collect();
+        for (lineage_id, objective) in sim.lineage_strategy_objectives.iter_mut() {
+            objective.target = objective.target.max(1);
+            objective.progress = objective.progress.min(objective.target);
+            if objective.completed_tick.is_some() && objective.failed_tick.is_some() {
+                if objective.completed_tick <= objective.failed_tick {
+                    objective.failed_tick = None;
+                } else {
+                    objective.completed_tick = None;
+                }
+            }
+            if let Some((strategy, expires_tick)) = sim.lineage_strategies.get(lineage_id) {
+                if objective.strategy == *strategy && objective.target > 0 {
+                    objective.expires_tick = *expires_tick;
+                }
+            }
+        }
         for (lineage_id, strategy, expires_tick) in legacy_objectives {
-            sim.tribes.abandon_objective(&lineage_id);
+            sim.lineage_strategy_objectives.swap_remove(&lineage_id);
             sim.start_strategy_objective(&lineage_id, &strategy, expires_tick);
         }
         sim.resolve_strategy_objective_expirations();
         // Old/imported saves may predate terrain effects for completed wells
         // and bridges. Reassert only operational infrastructure so an
         // unfinished project still grants no world effect.
-        crate::sim::simulation::civ_tick::reconcile_operational_infrastructure(&mut sim);
+        crate::sim::civ_tick::reconcile_operational_infrastructure(&mut sim);
         // The saved map is a cache, not source-of-truth. Rebuild it from
         // living residents and operational buildings so extinct/imported
         // stale rows disappear immediately on load without emitting events.
-        crate::sim::settlements::snapshots::rebuild_tiers(&mut sim);
-        crate::sim::adapters::economy::repair_loaded_trade(&mut sim);
-        crate::sim::settlements::town::settle_loaded_towns(&mut sim);
+        crate::sim::civ::settlements::rebuild_tiers(&mut sim);
+        crate::sim::civ::trade_routes::repair_loaded_state(&mut sim);
+        crate::sim::civ::civ_tick::town::settle_loaded_towns(&mut sim);
         sim.seed_relations_from_treaties();
         sim.index_nations();
         sim
@@ -465,7 +504,7 @@ impl Simulation {
                 org.wander_target = None;
             }
         }
-        for animal in self.wildlife.animals_mut().iter_mut() {
+        for animal in self.animals.iter_mut() {
             if WorldGrid::is_edge_border(animal.x as i32, animal.y as i32) {
                 animal.x = animal.x.clamp(interior_w_min, interior_w_max);
                 animal.y = animal.y.clamp(interior_h_min, interior_h_max);

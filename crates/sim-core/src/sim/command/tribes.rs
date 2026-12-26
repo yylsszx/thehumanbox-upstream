@@ -53,7 +53,7 @@ impl Simulation {
             self.launch_lineage_expedition(&lineage);
         }
         self.start_strategy_objective(&lineage, &strategy, expires_at);
-        self.tribes.plan(lineage, (strategy, expires_at));
+        self.lineage_strategies.insert(lineage, (strategy, expires_at));
         true
     }
 
@@ -79,14 +79,13 @@ impl Simulation {
         let (a, b) = (a.clone(), b.clone());
         for o in self.organisms.iter_mut().filter(|o| o.alive) {
             if o.lineage_id == a {
-                o.conflict.feel(b.clone().into(), attitude);
+                o.lineage_attitudes.insert(b.clone().into(), attitude);
             } else if o.lineage_id == b {
-                o.conflict.feel(a.clone().into(), attitude);
+                o.lineage_attitudes.insert(a.clone().into(), attitude);
             }
         }
         let name = |lid: &str| {
-            self.tribes
-                .names()
+            self.lineage_names
                 .get(lid)
                 .cloned()
                 .unwrap_or_else(|| lid.to_string())
@@ -145,9 +144,20 @@ impl Simulation {
         if !organism.alive || (self.tick_count < organism.directive_until && !organism.directive.is_empty()) {
             return;
         }
+        // A fighter on the road to a live battle keeps their march free of
+        // the day's guidance: the collective mind moves the raid bar (see
+        // `civ::society::mindnet`), it must not also rewrite the orders of
+        // the people already marching (mirrors the intent-level rule in
+        // `organism_tick`).
+        if organism.journey.as_ref().is_some_and(|j| {
+            self.battles
+                .iter()
+                .any(|b| b.ended_tick.is_none() && b.location == j.target)
+        }) {
+            return;
+        }
         let Some((strategy, expires_at)) = self
-            .tribes
-            .strategies()
+            .lineage_strategies
             .get(organism.lineage_id.as_str())
             .filter(|(_, expires_at)| *expires_at > self.tick_count)
             .cloned()

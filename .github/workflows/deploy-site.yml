@@ -1,0 +1,142 @@
+# Deploys the mirror of TheHumanBox to Cloudflare Pages, straight from main.
+#
+#   * https://thehumanbox-upstream.pages.dev — the game
+#     (root base; apps/web/public/_headers adds the cross-origin isolation
+#     headers, so the threaded wasm engine is used where the browser allows;
+#     apps/web/functions (upstream's own /ingest proxy) is picked up by
+#     wrangler with the bundle)
+#
+# The wasm recipe is the one the upstream pipeline proves green
+# (scripts/build-wasm.sh + scripts/build-wasm-threads.sh). Public-repo CI
+# minutes are free, so every push to main that touches the game redeploys;
+# Swatinem's target cache keeps rebuilds quick. The paths filter keeps the
+# daily sync heartbeat from rebuilding the whole site when nothing changed.
+# The sync workflow dispatches this one explicitly when upstream moved
+# (GITHUB_TOKEN ref updates do not trigger workflow runs on their own).
+name: Deploy site
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "crates/**"
+      - "apps/web/**"
+      - "scripts/build-wasm.sh"
+      - "scripts/build-wasm-threads.sh"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".node-version"
+      - ".github/workflows/deploy-site.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-site
+  cancel-in-progress: true
+
+jobs:
+  build-wasm:
+    name: Build wasm sim-core
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_NET_RETRY: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      # The threaded build rebuilds std with atomics, so it needs this
+      # nightly (same pin as the upstream pipeline).
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: nightly-2025-11-15
+          targets: wasm32-unknown-unknown
+          components: rust-src
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: . -> target
+          key: site
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-pack
+      - name: Build wasm sim-core (single)
+        run: scripts/build-wasm.sh
+      - name: Build wasm sim-core (threads)
+        run: scripts/build-wasm-threads.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: site-wasm
+          path: apps/web/src/wasm
+          retention-days: 1
+
+  cloudflare-pages:
+    name: Deploy to Cloudflare Pages
+    needs: build-wasm
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      deployments: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Stamp this build
+        id: stamp
+        run: echo "ts=$(date -u +%s)" >> "$GITHUB_OUTPUT"
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 10
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+          cache-dependency-path: apps/web/pnpm-lock.yaml
+      - name: pnpm install
+        working-directory: apps/web
+        run: pnpm install --frozen-lockfile
+      - name: Download wasm sim-core
+        uses: actions/download-artifact@v8
+        with:
+          name: site-wasm
+          path: apps/web/src/wasm
+      # Root base (the pages.dev host serves at /), so no VITE_BASE here.
+      - name: pnpm run build
+        working-directory: apps/web
+        env:
+          VITE_GIT_SHA: ${{ github.sha }}
+          VITE_BUILD_TS: ${{ steps.stamp.outputs.ts }}
+        run: pnpm run build
+      - name: Deploy to Cloudflare Pages
+        uses: cloudflare/wrangler-action@v4
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          workingDirectory: apps/web
+          command: pages deploy dist --project-name=thehumanbox-upstream --branch=main
+
+      - name: Verify the deployment (the path real players use)
+        working-directory: apps/web
+        run: |
+          set -euo pipefail
+          S=https://thehumanbox-upstream.pages.dev
+          # Pages deployments propagate fast, but still retry a little.
+          code=000
+          for i in $(seq 1 12); do
+            code=$(curl -s -o /tmp/site-index.html -w '%{http_code}' --max-time 30 "$S/" || echo 000)
+            echo "GET / (try $i) -> $code"
+            [ "$code" = "200" ] && break
+            sleep 10
+          done
+          [ "$code" = "200" ]
+          # The site must still be cross-origin isolated: the threaded wasm
+          # engine only loads on a COEP/COOP page, and the functions must
+          # not break the headers.
+          curl -sI --max-time 30 "$S/" | tee /tmp/site-headers.txt
+          grep -qi '^cross-origin-embedder-policy: require-corp' /tmp/site-headers.txt
+          grep -qi '^cross-origin-opener-policy: same-origin' /tmp/site-headers.txt
+          grep -q '<title>' /tmp/site-index.html
+          echo "site verified"

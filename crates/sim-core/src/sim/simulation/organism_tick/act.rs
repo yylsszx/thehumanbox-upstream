@@ -1,21 +1,12 @@
 use super::*;
 
 impl Simulation {
-    /// A road or a building stands here, so nobody digs.
-    pub(super) fn underfoot_is_built(&self, x: i32, y: i32) -> bool {
-        self.grid.road_at(x, y) != crate::world::grid::ROAD_NONE
-            || self.settlements.buildings().iter().any(|b| {
-                let (w, h) = b.footprint();
-                (b.x..b.x + i32::from(w)).contains(&x) && (b.y..b.y + i32::from(h)).contains(&y)
-            })
-    }
-
-    pub(crate) fn eat_food_here(&mut self, idx: usize, spatial: &SpatialIndex) -> bool {
+    pub(in crate::sim::simulation) fn eat_food_here(&mut self, idx: usize, spatial: &SpatialIndex) -> bool {
         let (cx, cy) = (self.organisms[idx].x as i32, self.organisms[idx].y as i32);
         if self.grid.get(cx, cy) != Tile::Food {
             return false;
         }
-        let cooking_bonus = if self.organisms[idx].knowledge.discoveries().has(Hot::Cooking) {
+        let cooking_bonus = if self.organisms[idx].discoveries.has(Hot::Cooking) {
             let near_fire = [(-1, 0), (1, 0), (0, -1), (0, 1)]
                 .iter()
                 .any(|&(dx, dy)| matches!(self.grid.get(cx + dx, cy + dy), Tile::Campfire | Tile::Fire));
@@ -36,8 +27,8 @@ impl Simulation {
         self.organisms[idx].log_event(format!("found and ate food at ({},{})", cx, cy));
         self.grid.leave_trail(cx, cy, TrailKind::Food, 2.0);
         self.broadcast_discovery(idx, cx, cy, "food", 8, spatial);
-        if self.organisms[idx].sickness.infection() > 0.01 {
-            self.organisms[idx].sickness.fade(0.88);
+        if self.organisms[idx].infection > 0.01 {
+            self.organisms[idx].infection *= 0.88;
         }
         true
     }
@@ -81,14 +72,8 @@ impl Simulation {
             // flames. Fire is never a valid destination, so route it through
             // the fallback, which picks the best genuinely safe neighbour and
             // returns `None` when the organism is trapped.
-            let aboard = f.decision_origin == crate::sim::transport::boats::TRAVEL;
-            let house_exit = (!aboard)
-                .then(|| walled_exit(&self.grid, ix, iy, action, self.organisms[idx].parched()))
-                .flatten();
-            let destination = if aboard {
-                // The boat has already moved, and its passenger goes where it goes.
-                Some((nx, ny))
-            } else if house_exit.is_some() {
+            let house_exit = walled_exit(&self.grid, ix, iy, action, self.organisms[idx].parched());
+            let destination = if house_exit.is_some() {
                 house_exit
             } else if (next_tile.walkable() && next_tile != Tile::Fire)
                 || (next_tile == Tile::Hut && self.organisms[idx].parched())
@@ -117,7 +102,7 @@ impl Simulation {
                 self.organisms[idx].y = my as f32;
                 self.grid.leave_trail(mx, my, TrailKind::Path, 0.06);
                 self.grid.stamp_pressure(mx, my);
-                let has_farming = self.organisms[idx].knowledge.discoveries().has(Hot::Farm);
+                let has_farming = self.organisms[idx].discoveries.has(Hot::Farm);
                 if has_farming {
                     let fidx = WorldGrid::idx(mx, my);
                     if self.grid.fertility[fidx] < 0.25 {
@@ -144,45 +129,47 @@ impl Simulation {
         } else if action == 9 {
             let (ox, oy) = (self.organisms[idx].x as i32, self.organisms[idx].y as i32);
             // Drink where they stand, or from the bank at the water beside them.
+            let (cx, cy) = if self.grid.get(ox, oy) == Tile::Water {
+                (ox, oy)
+            } else {
+                self.grid.water_beside(ox, oy).unwrap_or((ox, oy))
+            };
             // A frozen lake is still water: they break the ice to drink.
-            let (cx, cy) = self.grid.drink_at(ox, oy).unwrap_or((ox, oy));
-            if self.grid.get(cx, cy) == Tile::Ice {
+            let ice = (self.grid.get(cx, cy) != Tile::Water)
+                .then(|| self.grid.ice_beside(ox, oy))
+                .flatten();
+            if let Some((ix2, iy2)) = ice {
                 action_succeeded = true;
-                self.nature.draw_water((cx, cy), 1);
+                *self.water_use.entry((ix2, iy2)).or_default() += 1;
                 let o = &mut self.organisms[idx];
                 o.hydration = 1.0;
                 let fill = o.room_for(crate::organism::organism::Carried::Water).min(4) as u8;
-                o.belongings.add_water(fill);
-                if !self.drink_foul_water(idx, cx, cy) {
-                    let o = &mut self.organisms[idx];
-                    Organism::remember(&mut o.water_memory, cx, cy, 1.0, o.traits.memory_strength);
-                    o.think(
-                        if fill > 0 {
-                            "filling up through the ice"
-                        } else {
-                            "broke the ice to drink"
-                        },
-                        self.tick_count,
-                    );
-                }
+                o.inv_water = o.inv_water.saturating_add(fill);
+                Organism::remember(&mut o.water_memory, ix2, iy2, 1.0, o.traits.memory_strength);
+                o.think(
+                    if fill > 0 {
+                        "filling up through the ice"
+                    } else {
+                        "broke the ice to drink"
+                    },
+                    self.tick_count,
+                );
             } else if self.grid.get(cx, cy) == Tile::Water {
                 action_succeeded = true;
-                self.nature.draw_water((cx, cy), 1);
+                *self.water_use.entry((cx, cy)).or_insert(0) += 1;
                 self.organisms[idx].hydration = 1.0;
                 let room = self.organisms[idx].room_for(crate::organism::organism::Carried::Water);
                 let fill = room.min(4) as u8;
-                self.organisms[idx].belongings.add_water(fill);
+                self.organisms[idx].inv_water = self.organisms[idx].inv_water.saturating_add(fill);
+                let ms = self.organisms[idx].traits.memory_strength;
+                Organism::remember(&mut self.organisms[idx].water_memory, cx, cy, 1.0, ms);
+                self.organisms[idx].think("water consumed here", self.tick_count);
+                self.organisms[idx].log_event(format!("drank from water at ({},{})", cx, cy));
+                self.grid.leave_trail(cx, cy, TrailKind::Water, 2.0);
+                self.broadcast_discovery(idx, cx, cy, "water", 8, spatial);
                 self.organisms[idx].discover("water");
-                if !self.drink_foul_water(idx, cx, cy) {
-                    let ms = self.organisms[idx].traits.memory_strength;
-                    Organism::remember(&mut self.organisms[idx].water_memory, cx, cy, 1.0, ms);
-                    self.organisms[idx].think("water consumed here", self.tick_count);
-                    self.organisms[idx].log_event(format!("drank from water at ({},{})", cx, cy));
-                    self.grid.leave_trail(cx, cy, TrailKind::Water, 2.0);
-                    self.broadcast_discovery(idx, cx, cy, "water", 8, spatial);
-                    if self.organisms[idx].sickness.infection() > 0.01 {
-                        self.organisms[idx].sickness.fade(0.94);
-                    }
+                if self.organisms[idx].infection > 0.01 {
+                    self.organisms[idx].infection *= 0.94;
                 }
             } else {
                 for dx in -1i32..=1 {
@@ -202,6 +189,7 @@ impl Simulation {
                 &self.grid,
                 self.tick_count,
                 &mut self.events,
+                &self.patronage,
                 &mut self.rng,
             );
         } else if action == 11 {
@@ -212,12 +200,13 @@ impl Simulation {
                 &self.grid,
                 self.tick_count,
                 &mut self.events,
+                &self.patronage,
                 &mut self.rng,
             );
             action_succeeded = alarm_reward > 0.0;
             signal_reward += alarm_reward;
         } else if action == 12 {
-            if self.tick_count - self.organisms[idx].conflict.last_challenged() >= 80 {
+            if self.tick_count - self.organisms[idx].last_challenged >= 80 {
                 let before = signal_reward;
                 signal_reward += social::challenge_stranger(
                     idx,
@@ -240,13 +229,14 @@ impl Simulation {
                 self.tick_count,
                 &mut self.events,
                 &mut self.history,
+                &self.patronage,
                 &mut self.rng,
             );
             if signal_reward > before {
                 self.organisms[idx].log_event(format!("shared knowledge with kin near ({},{})", ix, iy));
             }
         } else if action == 14 {
-            if self.organisms[idx].belongings.load() == 0 {
+            if self.organisms[idx].carrying == 0 {
                 let tile = self.grid.get(ix, iy);
                 let rock_near = [
                     (-1, 0),
@@ -262,8 +252,8 @@ impl Simulation {
                 .any(|&(dx, dy)| matches!(self.grid.get(ix + dx, iy + dy), Tile::Rock));
                 if rock_near {
                     action_succeeded = true;
-                    self.organisms[idx].belongings.set_load(200);
-                    self.organisms[idx].belongings.set_load_type(2);
+                    self.organisms[idx].carrying = 200;
+                    self.organisms[idx].carrying_type = 2;
                     signal_reward += 0.015;
                     self.organisms[idx].think("gathering stone", self.tick_count);
                     let name = self.organisms[idx].name.clone();
@@ -272,8 +262,8 @@ impl Simulation {
                     }
                 } else if matches!(tile, Tile::Grass | Tile::Food) {
                     action_succeeded = true;
-                    self.organisms[idx].belongings.set_load(250);
-                    self.organisms[idx].belongings.set_load_type(1);
+                    self.organisms[idx].carrying = 250;
+                    self.organisms[idx].carrying_type = 1;
                     signal_reward += 0.015;
                     self.organisms[idx].think("gathering wood", self.tick_count);
                     self.organisms[idx].discover("wood");
@@ -281,8 +271,8 @@ impl Simulation {
             }
         } else if action == 15 {
             let tile = self.grid.get(ix, iy);
-            if self.organisms[idx].belongings.load() > 0
-                && self.organisms[idx].belongings.load_type() != 2
+            if self.organisms[idx].carrying > 0
+                && self.organisms[idx].carrying_type != 2
                 && matches!(
                     tile,
                     Tile::Grass | Tile::Ash | Tile::Food | Tile::Snow | Tile::Sand
@@ -292,8 +282,8 @@ impl Simulation {
                 self.grid.set(ix, iy, Tile::Campfire);
                 *self.grid.fire_intensity_mut(ix, iy) = 1.0;
                 self.physics.register_fire(ix, iy);
-                self.organisms[idx].belongings.set_load(0);
-                self.organisms[idx].belongings.set_load_type(0);
+                self.organisms[idx].carrying = 0;
+                self.organisms[idx].carrying_type = 0;
                 signal_reward += 0.05;
                 let name = self.organisms[idx].name.clone();
                 self.organisms[idx].think("tending fire", self.tick_count);
@@ -326,7 +316,7 @@ impl Simulation {
                 );
             }
         } else if action == 17 {
-            let sheltered = self.organisms[idx].near_shelter(&self.grid, self.settlements.buildings());
+            let sheltered = self.organisms[idx].near_shelter(&self.grid, &self.buildings);
             let recovery = if sheltered { 0.045 } else { 0.018 };
             let comfort = if sheltered { 0.055 } else { 0.018 };
             self.organisms[idx].energy = (self.organisms[idx].energy + recovery).min(1.0);
@@ -354,9 +344,6 @@ impl Simulation {
         } else if action == 18 {
             let tile = self.grid.get(ix, iy);
             match tile {
-                Tile::Sand if self.underfoot_is_built(ix, iy) => {
-                    self.organisms[idx].think("no place to dig a well", self.tick_count);
-                }
                 Tile::Sand => {
                     if self.rng.random::<f32>() < 0.06 {
                         self.grid.set(ix, iy, Tile::Water);
@@ -395,7 +382,7 @@ impl Simulation {
             let fert = self.grid.fertility[fi];
             // Foraging finds what the season grows: plenty in spring, roots
             // and scraps in winter, and little where the land is picked over.
-            let season = crate::sim::nature::seasons::forage_season(self.season());
+            let season = crate::sim::seasons::forage_season(self.season());
             let picked_over = 1.0 / (1.0 + self.grid.pressure[fi] * 0.6);
             let chance = (0.10 + fert * 0.18) * season * picked_over;
             if matches!(self.grid.get(ix, iy), Tile::Grass) && self.rng.random::<f32>() < chance {
@@ -454,7 +441,8 @@ impl Simulation {
             }
         } else if action == 21 {
             let (sx, sy) = (self.organisms[idx].x, self.organisms[idx].y);
-            let my_vocab = self.organisms[idx].heritage.vocabulary().clone();
+            let my_vocab = self.organisms[idx].vocabulary.clone();
+            let singer_lineage = self.organisms[idx].lineage_id;
             let listeners: Vec<usize> = spatial
                 .ordered_nearby(&self.organisms, sx, sy, 6)
                 .filter(|(i, o)| *i != idx && o.alive)
@@ -462,10 +450,13 @@ impl Simulation {
                 .map(|(i, _)| i)
                 .collect();
             for &li in &listeners {
+                // Song converges a crowd's tongue, but a patronage pair
+                // still holds its words back from each other (see
+                // `stratification`).
+                let factor = self.borrow_factor(&singer_lineage, &self.organisms[li].lineage_id);
                 self.organisms[li]
-                    .heritage
-                    .speech()
-                    .absorb_from(&my_vocab, &mut self.rng);
+                    .vocabulary
+                    .absorb_from_with_rate(&my_vocab, &mut self.rng, factor);
                 self.organisms[li].fear_level = (self.organisms[li].fear_level - 0.05).max(0.0);
                 self.organisms[li].comfort = (self.organisms[li].comfort + 0.03).min(1.0);
             }
@@ -498,7 +489,7 @@ impl Simulation {
             if self.grid.get(ix, iy) == Tile::Food
                 && self.organisms[idx].room_for(crate::organism::organism::Carried::Food) > 0
             {
-                self.organisms[idx].belongings.add_food(1);
+                self.organisms[idx].inv_food = self.organisms[idx].inv_food.saturating_add(1);
                 self.grid.set(ix, iy, Tile::Grass);
                 self.grid.reduce_fertility(ix, iy, 0.05);
                 signal_reward += 0.01;
@@ -553,7 +544,7 @@ impl Simulation {
         } else if action == 25 {
             self.grid.leave_trail(ix, iy, TrailKind::Path, 1.5);
             self.grid.add_structure(ix, iy, 0.02);
-            self.settlements.active_structure_tiles_mut().insert((ix, iy));
+            self.active_structure_tiles.insert((ix, iy));
             self.organisms[idx].think("marking territory", self.tick_count);
             signal_reward += 0.008;
         } else if action >= 26 {
@@ -575,8 +566,13 @@ impl Simulation {
                     // this exact shipment so delivery can reinforce the
                     // originating Q-table row, including across save/reload.
                     let sender_id = self.organisms[idx].id;
-                    self.economy
-                        .note_dispatch(&sender_id, self.tick_count, &perception);
+                    if let Some(caravan) = self.caravans.iter_mut().rev().find(|caravan| {
+                        caravan.sender_org_id == sender_id
+                            && caravan.departed_tick == self.tick_count
+                            && caravan.dispatch_state.is_empty()
+                    }) {
+                        caravan.dispatch_state = perception.clone();
+                    }
                 }
             }
         }

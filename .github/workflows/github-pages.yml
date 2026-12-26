@@ -1,0 +1,131 @@
+# Publishes the mirror of TheHumanBox to GitHub Pages, straight from main.
+#
+#   * https://yylsszx.github.io/thehumanbox-upstream/ — the game
+#
+# GitHub Pages serves under a sub-path and cannot send the COEP/COOP
+# headers the threaded wasm engine needs, so the site there runs the
+# single-threaded engine (the app already picks it when the page is not
+# cross-origin isolated — same world, just one core). Cloudflare Pages
+# (deploy-site.yml) keeps the cross-origin-isolated root build with the
+# threaded engine: both hosts, one repository, one wasm recipe.
+#
+# The recipe matches deploy-site.yml (scripts/build-wasm.sh +
+# scripts/build-wasm-threads.sh — the threads module is built too so the
+# bundle is identical); only the Vite base differs (VITE_BASE is the
+# repository's Pages sub-path).
+name: GitHub Pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "crates/**"
+      - "apps/web/**"
+      - "scripts/build-wasm.sh"
+      - "scripts/build-wasm-threads.sh"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".node-version"
+      - ".github/workflows/github-pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: github-pages
+  cancel-in-progress: true
+
+jobs:
+  build-wasm:
+    name: Build wasm sim-core
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_NET_RETRY: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: nightly-2025-11-15
+          targets: wasm32-unknown-unknown
+          components: rust-src
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: . -> target
+          key: ghpages
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-pack
+      - name: Build wasm sim-core (single)
+        run: scripts/build-wasm.sh
+      - name: Build wasm sim-core (threads)
+        run: scripts/build-wasm-threads.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ghpages-wasm
+          path: apps/web/src/wasm
+          retention-days: 1
+
+  build:
+    name: Build the site for the Pages sub-path
+    needs: build-wasm
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Stamp this build
+        id: stamp
+        run: echo "ts=$(date -u +%s)" >> "$GITHUB_OUTPUT"
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 10
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+          cache-dependency-path: apps/web/pnpm-lock.yaml
+      - name: pnpm install
+        working-directory: apps/web
+        run: pnpm install --frozen-lockfile
+      - name: Download wasm sim-core
+        uses: actions/download-artifact@v8
+        with:
+          name: ghpages-wasm
+          path: apps/web/src/wasm
+      # GitHub Pages project sites live under /<repository>/: root the
+      # build there. All asset URLs (bundled and public) resolve under it.
+      - name: pnpm run build
+        working-directory: apps/web
+        env:
+          VITE_BASE: /thehumanbox-upstream/
+          VITE_GIT_SHA: ${{ github.sha }}
+          VITE_BUILD_TS: ${{ steps.stamp.outputs.ts }}
+        run: pnpm run build
+      # Jekyll would skip files and folders it treats as special (_headers,
+      # _routes.json); turn it off so Pages serves the bundle as-is.
+      - name: Disable Jekyll
+        working-directory: apps/web
+        run: touch dist/.nojekyll
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: apps/web/dist
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

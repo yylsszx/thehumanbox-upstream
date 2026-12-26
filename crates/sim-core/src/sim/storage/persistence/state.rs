@@ -1,6 +1,4 @@
 use super::*;
-use crate::sim::farming::land_memory::{ClearedForest, LandMemory, TownRuin};
-use crate::sim::settlements::{migration::Migration, Settlements};
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -185,19 +183,6 @@ pub struct SaveState {
     /// Wary game by patch of land: (patch x, patch y, wariness), sorted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) game_wariness: Vec<(i32, i32, f32)>,
-    /// Grazed-down land (see `simulation::pasture`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(super) pasture: Vec<(u32, f32, f32)>,
-    /// Kinds with no wild pair left, by saved number, and since when.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(super) wild_gone_since: Vec<(u8, u64)>,
-    /// The cairns standing, by place.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(super) waymarks: Vec<crate::sim::transport::waymarks::Waymark>,
-    /// Spears, nets and the like are things people hold. Absent in a world
-    /// saved while knowing of them was enough: its people are outfitted on load.
-    #[serde(default)]
-    pub(super) gear_is_real: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) focus_points: Vec<(i32, i32, u64)>,
     #[serde(default)]
@@ -209,34 +194,43 @@ pub struct SaveState {
     #[serde(default)]
     pub(super) lineage_homes: HashMap<String, [i32; 3]>,
     #[serde(default)]
-    pub(super) lineage_eras: HashMap<crate::intern::Sym, crate::sim::tribes::eras::Era>,
+    pub(super) lineage_eras: HashMap<crate::intern::Sym, crate::sim::era::Era>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub(super) lineage_era_since: HashMap<crate::intern::Sym, u64>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub(super) infrastructure_loss_since: HashMap<crate::intern::Sym, u64>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    pub(super) recovery_ceiling: HashMap<crate::intern::Sym, crate::sim::tribes::eras::Era>,
+    pub(super) recovery_ceiling: HashMap<crate::intern::Sym, crate::sim::era::Era>,
     #[serde(default)]
-    pub(super) labor: std::collections::BTreeMap<String, crate::sim::economy::livelihoods::Market>,
+    pub(super) labor: std::collections::BTreeMap<String, crate::sim::civ::society::livelihoods::Market>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    pub(super) historical_eras: HashMap<crate::intern::Sym, crate::sim::tribes::eras::history::Progress>,
+    pub(super) historical_eras: HashMap<crate::intern::Sym, crate::sim::era::history::Progress>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub(super) lineage_branches:
-        HashMap<crate::intern::Sym, crate::sim::tribes::era_branches::LineageBranchSave>,
+        HashMap<crate::intern::Sym, crate::sim::simulation::era_branches::LineageBranchSave>,
     #[serde(default)]
     pub(super) lineage_generations_reached: HashMap<String, u32>,
     #[serde(default)]
     pub(super) lineage_unrest: HashMap<String, f32>,
+    /// Emergent patronage bonds; absent (and empty) in older saves.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub(super) patronage: HashMap<
+        (crate::intern::Sym, crate::intern::Sym),
+        crate::sim::civ::society::stratification::PatronBond,
+    >,
+    /// The collective minds; absent (and empty) in older saves.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub(super) lineage_minds: HashMap<crate::intern::Sym, crate::sim::civ::society::mindnet::MindNet>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub(super) lineage_customs: std::collections::BTreeMap<String, crate::sim::tribes::customs::Customs>,
+    pub(super) lineage_customs: std::collections::BTreeMap<String, crate::sim::agents::customs::Customs>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    pub(super) lineage_winter_memory: HashMap<String, crate::sim::tribes::hard_winters::WinterMemory>,
+    pub(super) lineage_winter_memory: HashMap<String, crate::sim::civ::society::hard_winters::WinterMemory>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    pub(super) lineage_war_weariness: HashMap<String, crate::sim::war::war_weariness::WarWeariness>,
+    pub(super) lineage_war_weariness: HashMap<String, crate::sim::civ::society::war_weariness::WarWeariness>,
     #[serde(default)]
-    pub(super) lineage_crime: HashMap<String, crate::sim::tribes::crime::CrimeTally>,
+    pub(super) lineage_crime: HashMap<String, crate::sim::civ::society::crime::CrimeTally>,
     #[serde(default)]
-    pub(super) goals: crate::sim::divine::goals::GoalBook,
+    pub(super) goals: crate::sim::goals::GoalBook,
     pub(super) current_era: String,
     pub(super) sex_words: Vec<String>,
     pub(crate) world_seed: u64,
@@ -250,16 +244,16 @@ pub struct SaveState {
     pub(super) rng: Option<ChaCha8Rng>,
     pub(super) flood_tiles: Vec<(i32, i32, u64)>,
     #[serde(default)]
-    pub(super) wards: Vec<crate::sim::divine::wards::Ward>,
+    pub(super) wards: Vec<crate::sim::civ::wards::Ward>,
     #[serde(default)]
-    pub(super) fallout: Vec<crate::sim::nature::world_events::Fallout>,
+    pub(super) fallout: Vec<crate::sim::world_events::Fallout>,
     /// The recent dead the revive tool may still raise.
     #[serde(default)]
     pub(super) fallen: std::collections::VecDeque<(String, u64)>,
     #[serde(default)]
-    pub(super) plantings: std::collections::BTreeMap<u32, crate::sim::farming::plantings::Planting>,
+    pub(super) plantings: std::collections::BTreeMap<u32, crate::sim::tech::plantings::Planting>,
     #[serde(default)]
-    pub(super) prayers: crate::sim::divine::prayers::PrayerState,
+    pub(super) prayers: crate::sim::civ::prayers::PrayerState,
     #[serde(default)]
     pub(super) hard_winter: bool,
     #[serde(default)]
@@ -271,45 +265,45 @@ pub struct SaveState {
     #[serde(default)]
     pub(super) settlement_tiers: HashMap<String, u8>,
     #[serde(default)]
-    pub(super) buildings: Vec<crate::sim::settlements::buildings::Building>,
+    pub(super) buildings: Vec<crate::sim::buildings::Building>,
     #[serde(default)]
     pub(super) next_building_id: u32,
     #[serde(default)]
-    pub(super) governments: HashMap<String, crate::sim::tribes::government::Government>,
+    pub(super) governments: HashMap<String, crate::sim::government::Government>,
     #[serde(default)]
-    pub(super) religions: Vec<crate::sim::culture::works::Religion>,
+    pub(super) religions: Vec<crate::sim::culture::Religion>,
     #[serde(default)]
     pub(super) next_religion_id: u32,
     #[serde(default)]
-    pub(super) artworks: Vec<crate::sim::culture::works::Artwork>,
+    pub(super) artworks: Vec<crate::sim::culture::Artwork>,
     #[serde(default)]
     pub(super) next_artwork_id: u32,
     #[serde(default)]
-    pub(super) festivals: Vec<crate::sim::culture::works::Festival>,
+    pub(super) festivals: Vec<crate::sim::culture::Festival>,
     #[serde(default)]
     pub(super) next_festival_id: u32,
     #[serde(default)]
     pub(super) last_witness_tick: u64,
     #[serde(default)]
-    pub(super) books: Vec<crate::sim::culture::language_tech::Book>,
+    pub(super) books: Vec<crate::sim::language_tech::Book>,
     #[serde(default)]
     pub(super) next_book_id: u32,
     #[serde(default)]
-    pub(super) farms: Vec<crate::sim::farming::agriculture::Farm>,
+    pub(super) farms: Vec<crate::sim::agriculture::Farm>,
     #[serde(default)]
     pub(super) next_farm_id: u32,
     #[serde(default)]
-    pub(super) vehicles: Vec<crate::sim::transport::transportation::Vehicle>,
+    pub(super) vehicles: Vec<crate::sim::transportation::Vehicle>,
     #[serde(default)]
     pub(super) next_vehicle_id: u32,
     #[serde(default)]
-    pub(super) battles: Vec<crate::sim::war::warfare::Battle>,
+    pub(super) battles: Vec<crate::sim::warfare::Battle>,
     #[serde(default)]
     pub(super) next_battle_id: u32,
     #[serde(default)]
-    pub(super) treaties: Vec<crate::sim::war::warfare::Treaty>,
+    pub(super) treaties: Vec<crate::sim::warfare::Treaty>,
     #[serde(default)]
-    pub(super) outbreaks: Vec<crate::sim::health::Outbreak>,
+    pub(super) outbreaks: Vec<crate::sim::medicine::Outbreak>,
     #[serde(default)]
     pub(super) milestones_achieved: HashSet<String>,
     #[serde(default)]
@@ -317,11 +311,11 @@ pub struct SaveState {
     #[serde(default)]
     pub(super) headlines: Vec<(u64, String)>,
     #[serde(default)]
-    pub(super) trades: Vec<crate::sim::economy::goods::Trade>,
+    pub(super) trades: Vec<crate::sim::economy::Trade>,
     #[serde(default)]
-    pub(super) trade_routes: Vec<crate::sim::economy::trade_routes::TradeRoute>,
+    pub(super) trade_routes: Vec<crate::sim::civ::trade_routes::TradeRoute>,
     #[serde(default)]
-    pub(super) caravans: Vec<crate::sim::economy::trade_routes::Caravan>,
+    pub(super) caravans: Vec<crate::sim::civ::trade_routes::Caravan>,
     #[serde(default)]
     pub(super) next_trade_route_id: u32,
     #[serde(default)]
@@ -335,28 +329,32 @@ pub struct SaveState {
     #[serde(default)]
     pub(super) water_use: Vec<WaterUseSave>,
     #[serde(default)]
-    pub(super) field_fortifications: Vec<crate::sim::war::warfare::FieldFortification>,
+    pub(super) field_fortifications: Vec<crate::sim::warfare::FieldFortification>,
     #[serde(default)]
-    pub(super) village_roads: Vec<crate::sim::transport::village_roads::VillageRoad>,
+    pub(super) village_roads: Vec<crate::sim::civ::land::village_roads::VillageRoad>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(super) rail_lines: Vec<crate::sim::transport::railways::RailLine>,
+    pub(super) rail_lines: Vec<crate::sim::tech::railways::RailLine>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(super) rail_remnants: Vec<crate::sim::transport::networks::RailRemnant>,
+    pub(super) rail_remnants: Vec<crate::sim::tech::networks::RailRemnant>,
     #[serde(
         default,
-        skip_serializing_if = "crate::sim::transport::road_net::RoadNet::is_empty"
+        skip_serializing_if = "crate::sim::civ::land::road_net::RoadNet::is_empty"
     )]
-    pub(super) road_net: crate::sim::transport::road_net::RoadNet,
-    #[serde(default, skip_serializing_if = "SavedLand::is_empty")]
-    pub(super) land: SavedLand,
-    #[serde(default, skip_serializing_if = "crate::sim::nature::waters::Waters::is_empty")]
-    pub(super) waters: crate::sim::nature::waters::Waters,
-    #[serde(default, skip_serializing_if = "SavedDiplomacy::is_empty")]
-    pub(super) diplomacy: SavedDiplomacy,
+    pub(super) road_net: crate::sim::civ::land::road_net::RoadNet,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::sim::civ::land::land_memory::LandMemory::is_empty"
+    )]
+    pub(super) land: crate::sim::civ::land::land_memory::LandMemory,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::sim::civ::society::diplomacy::Diplomacy::is_empty"
+    )]
+    pub(super) diplomacy: crate::sim::civ::society::diplomacy::Diplomacy,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(super) cart_grain: Vec<crate::sim::farming::CartGrain>,
+    pub(super) cart_grain: Vec<crate::sim::civ::land::village_carts::CartGrain>,
     #[serde(default, alias = "town_plazas")]
-    pub(super) towns: Vec<crate::sim::settlements::town::Town>,
+    pub(super) towns: Vec<crate::sim::civ::civ_tick::town::Town>,
     #[serde(default)]
     pub(super) next_town_id: u32,
     #[serde(
@@ -461,160 +459,5 @@ impl<'de> Deserialize<'de> for Compact {
             }
         }
         deserializer.deserialize_seq(V)
-    }
-}
-
-/// What the land remembers and who is on the move, saved together as they always have been.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub(super) struct SavedLand {
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    cleared: Vec<ClearedForest>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    ruins: Vec<TownRuin>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    migrations: Vec<Migration>,
-    next_migration: u32,
-    warming: u16,
-}
-
-impl SavedLand {
-    pub(super) fn capture(land: &LandMemory, settlements: &Settlements) -> Self {
-        Self {
-            cleared: land.cleared.clone(),
-            ruins: land.ruins.clone(),
-            migrations: settlements.migrations().clone(),
-            next_migration: settlements.next_migration(),
-            warming: land.warming,
-        }
-    }
-
-    pub(super) fn split(self) -> (LandMemory, Vec<Migration>, u32) {
-        let land = LandMemory {
-            cleared: self.cleared,
-            ruins: self.ruins,
-            warming: self.warming,
-            ..Default::default()
-        };
-        (land, self.migrations, self.next_migration)
-    }
-
-    fn is_empty(&self) -> bool {
-        self.cleared.is_empty()
-            && self.ruins.is_empty()
-            && self.migrations.is_empty()
-            && self.next_migration == 0
-            && self.warming == 0
-    }
-
-    pub(super) fn shift(&mut self, dx: i32, dy: i32) {
-        let move_by = |p: &mut [i32; 2]| {
-            p[0] += dx;
-            p[1] += dy;
-        };
-        self.cleared.iter_mut().for_each(|c| move_by(&mut c.at));
-        self.ruins.iter_mut().for_each(|r| move_by(&mut r.center));
-        for m in &mut self.migrations {
-            move_by(&mut m.from);
-            move_by(&mut m.to);
-            m.path.iter_mut().for_each(move_by);
-        }
-    }
-}
-
-// Keep the original field order and keys, though the two histories now have different owners.
-#[derive(Default, Serialize, Deserialize)]
-#[serde(default)]
-pub(super) struct SavedDiplomacy {
-    #[serde(skip_serializing_if = "crate::sim::war::relations::Relations::is_empty")]
-    relations: crate::sim::war::relations::Relations,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    wars: Vec<crate::sim::war::warfare::War>,
-    next_war_id: u32,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    nations: Vec<crate::sim::tribes::nations::Nation>,
-    next_nation_id: u32,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    claims: Vec<crate::sim::tribes::rulers::Claim>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    marriages: Vec<crate::sim::tribes::rulers::RoyalMarriage>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    losses: Vec<crate::sim::war::vengeance::Loss>,
-}
-impl SavedDiplomacy {
-    fn is_empty(&self) -> bool {
-        self.relations.is_empty()
-            && self.wars.is_empty()
-            && self.next_war_id == 0
-            && self.nations.is_empty()
-            && self.next_nation_id == 0
-            && self.claims.is_empty()
-            && self.marriages.is_empty()
-            && self.losses.is_empty()
-    }
-    pub(super) fn capture(
-        war: &crate::sim::war::diplomacy::Diplomacy,
-        crowns: &crate::sim::tribes::Crowns,
-    ) -> Self {
-        Self {
-            relations: war.relations.clone(),
-            wars: war.wars.clone(),
-            next_war_id: war.next_war_id,
-            nations: crowns.nations().to_vec(),
-            next_nation_id: crowns.next_id(),
-            claims: crowns.claims().to_vec(),
-            marriages: crowns.marriages().to_vec(),
-            losses: war.losses.clone(),
-        }
-    }
-    pub(super) fn restore(self) -> (crate::sim::war::diplomacy::Diplomacy, crate::sim::tribes::Crowns) {
-        (
-            crate::sim::war::diplomacy::Diplomacy {
-                relations: self.relations,
-                wars: self.wars,
-                next_war_id: self.next_war_id,
-                losses: self.losses,
-                ..Default::default()
-            },
-            crate::sim::tribes::Crowns::restore(
-                self.nations,
-                self.next_nation_id,
-                self.claims,
-                self.marriages,
-            ),
-        )
-    }
-}
-
-#[cfg(test)]
-mod saved_land {
-    use super::*;
-
-    #[test]
-    fn what_the_land_remembers_is_saved_and_moves_with_the_map() {
-        let mut land = SavedLand::default();
-        assert!(land.is_empty());
-        land.cleared.push(ClearedForest {
-            at: [4, 5],
-            biome: 3,
-            tick: 9,
-        });
-        land.ruins.push(TownRuin {
-            id: 2,
-            center: [10, 10],
-            ..Default::default()
-        });
-        land.migrations.push(Migration {
-            to: [6, 6],
-            path: vec![[6, 6]],
-            ..Default::default()
-        });
-        let mut back: SavedLand = serde_json::from_str(&serde_json::to_string(&land).unwrap()).unwrap();
-        back.shift(3, -2);
-        assert_eq!((back.cleared[0].at, back.cleared[0].tick), ([7, 3], 9));
-        assert_eq!(back.ruins[0].center, [13, 8]);
-        assert_eq!(back.migrations[0].to, [9, 4]);
-        assert_eq!(back.migrations[0].path, [[9, 4]]);
-        assert!(serde_json::from_str::<SavedLand>("{}").unwrap().is_empty());
     }
 }

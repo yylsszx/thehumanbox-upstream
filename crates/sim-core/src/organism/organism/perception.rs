@@ -3,8 +3,7 @@ use crate::organism::columns::NeighbourCols;
 use crate::world::grid::{HEIGHT, WIDTH};
 
 impl Organism {
-    #[cfg(test)]
-    pub(crate) fn perceive(
+    pub fn perceive(
         &self,
         grid: &WorldGrid,
         organisms: &[Organism],
@@ -13,9 +12,20 @@ impl Organism {
         spatial: &crate::sim::spatial::SpatialIndex,
     ) -> String {
         let mut nearby = Vec::with_capacity(16);
-        self.perceive_into(grid, organisms, night, animal_near, spatial, &mut nearby, None, 0)
+        self.perceive_into(
+            grid,
+            organisms,
+            night,
+            animal_near,
+            spatial,
+            &mut nearby,
+            None,
+            0,
+            '.',
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn perceive_into(
         &self,
         grid: &WorldGrid,
@@ -26,6 +36,7 @@ impl Organism {
         nearby: &mut Vec<usize>,
         hot: Option<NeighbourCols<'_>>,
         self_idx: usize,
+        patron_char: char,
     ) -> String {
         let (ix, iy) = (self.x as i32, self.y as i32);
         let scan: i32 = if night {
@@ -45,7 +56,7 @@ impl Organism {
         } else {
             0
         };
-        let hunger = if self.sickness.infection() > 0.5 {
+        let hunger = if self.infection > 0.5 {
             hunger_raw.max(1)
         } else {
             hunger_raw
@@ -220,7 +231,7 @@ impl Organism {
             }
         };
 
-        let inf_level = health_infection_key(self.health, self.sickness.infection());
+        let inf_level = health_infection_key(self.health, self.infection);
 
         let danger_near = self
             .danger_memory
@@ -238,13 +249,13 @@ impl Organism {
             }
         };
 
-        let carry_char = match (self.belongings.load() > 0, self.belongings.load_type()) {
+        let carry_char = match (self.carrying > 0, self.carrying_type) {
             (true, 2) => 'R',
             (true, _) => 'K',
             _ => '0',
         };
-        let food_reserve_char = reserve_char(self.belongings.food(), 3);
-        let water_reserve_char = reserve_char(self.belongings.water(), 4);
+        let food_reserve_char = reserve_char(self.inv_food, 3);
+        let water_reserve_char = reserve_char(self.inv_water, 4);
 
         let shelter_char = {
             let s = hut_or_rock_beside
@@ -294,6 +305,7 @@ impl Organism {
             shelter_char,
             animal_char,
             hazard_char,
+            patron_char,
         })
     }
 
@@ -329,7 +341,7 @@ impl Organism {
     pub(crate) fn has_shelter_within_reference(
         &self,
         grid: &WorldGrid,
-        buildings: &[crate::sim::settlements::buildings::Building],
+        buildings: &[crate::sim::buildings::Building],
         radius: i32,
     ) -> bool {
         let (ix, iy) = (self.x as i32, self.y as i32);
@@ -425,7 +437,7 @@ impl Organism {
     pub(crate) fn find_shelter_tile_reference(
         &self,
         grid: &WorldGrid,
-        buildings: &[crate::sim::settlements::buildings::Building],
+        buildings: &[crate::sim::buildings::Building],
         radius: i32,
     ) -> Option<(i32, i32)> {
         let (ix, iy) = (self.x as i32, self.y as i32);
@@ -484,6 +496,11 @@ pub(super) struct KeyParts {
     pub shelter_char: char,
     pub animal_char: char,
     pub hazard_char: char,
+    /// The lineage's patronage position (see `civ::society::stratification`):
+    /// '.' free, 'd' dependent, 'p' patron, 'b' both. Not a need of the
+    /// body; the learned strategy for a bound life is simply not the one
+    /// for a free one, and the key must tell them apart.
+    pub patron_char: char,
 }
 
 /// A digit the key writes for a small non-negative number, as `format!` would
@@ -513,10 +530,11 @@ fn health_infection_key(health: f32, infection: f32) -> char {
     char::from(b'0' + infection_level + 3 * injury_level)
 }
 
-/// Join the pieces into the Q-table key: 21 characters, one allocation, no
-/// formatting machinery.
+/// Join the pieces into the Q-table key: 22 characters, one allocation, no
+/// formatting machinery. The 21-character keys of old saves simply never
+/// match a new perception; they are re-learned as the world goes on.
 pub(super) fn perception_key(k: &KeyParts) -> String {
-    let mut key = String::with_capacity(21);
+    let mut key = String::with_capacity(22);
     key.push(digit(k.hunger));
     key.push(digit(k.thirst));
     key.push(k.food_dir);
@@ -538,6 +556,7 @@ pub(super) fn perception_key(k: &KeyParts) -> String {
     key.push(k.shelter_char);
     key.push(k.animal_char);
     key.push(k.hazard_char);
+    key.push(k.patron_char);
     key
 }
 
@@ -545,7 +564,7 @@ pub(super) fn perception_key(k: &KeyParts) -> String {
 #[cfg(test)]
 pub(super) fn perception_key_reference(k: &KeyParts) -> String {
     format!(
-        "{hunger}{thirst}{food_dir}{water_dir}{mem_food}{mem_water}{fire_near_c}{org_near}{food_tr}{water_tr}{kin_near}{att_char}{inf_level}{dnear}{warmth}{carry}{food_reserve}{water_reserve}{shelter}{animal}{hazard}",
+        "{hunger}{thirst}{food_dir}{water_dir}{mem_food}{mem_water}{fire_near_c}{org_near}{food_tr}{water_tr}{kin_near}{att_char}{inf_level}{dnear}{warmth}{carry}{food_reserve}{water_reserve}{shelter}{animal}{hazard}{patron}",
         hunger = k.hunger,
         thirst = k.thirst,
         food_dir = k.food_dir,
@@ -567,6 +586,7 @@ pub(super) fn perception_key_reference(k: &KeyParts) -> String {
         shelter = k.shelter_char,
         animal = k.animal_char,
         hazard = k.hazard_char,
+        patron = k.patron_char,
     )
 }
 
@@ -617,6 +637,7 @@ mod key_tests {
                 shelter_char: ['S', 'E'][pick(2)],
                 animal_char: ['A', '.'][pick(2)],
                 hazard_char: ['H', 'h', '.'][pick(3)],
+                patron_char: ['.', 'd', 'p', 'b'][pick(4)],
             };
             assert_eq!(perception_key(&k), perception_key_reference(&k));
         }

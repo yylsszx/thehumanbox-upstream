@@ -9,7 +9,7 @@ fn perception_distinguishes_injury_without_losing_infection() {
     let mut org = learning_test_org(0.5, 0.5, 0.5, 0.5);
     org.x = 50.0;
     org.y = 50.0;
-    org.sickness.set_infection(0.2);
+    org.infection = 0.2;
     org.health = 0.9;
     let healthy = org.perceive(&grid, &[], false, false, &spatial);
     org.health = 0.3;
@@ -118,8 +118,8 @@ fn perception_encodes_carried_food_and_water_reserves() {
         5000,
         traits,
     );
-    org.belongings.set_food(3);
-    org.belongings.set_water(1);
+    org.inv_food = 3;
+    org.inv_water = 1;
 
     let perception = org.perceive(&grid, &[], false, false, &spatial);
 
@@ -222,8 +222,8 @@ fn shared_perception_query_preserves_social_and_attitude_fields() {
                 person
             })
             .collect();
-        people[0].conflict.feel("ally".into(), 0.8);
-        people[0].conflict.feel("enemy".into(), -0.8);
+        people[0].lineage_attitudes.insert("ally".into(), 0.8);
+        people[0].lineage_attitudes.insert("enemy".into(), -0.8);
 
         for bucket_size in [3, 5, 10, 16] {
             let spatial = SpatialIndex::build(&people, bucket_size);
@@ -232,8 +232,17 @@ fn shared_perception_query_preserves_social_and_attitude_fields() {
                 let expected = previous_fields(&people[0], &people, &spatial, scan);
                 let fresh = people[0].perceive(&grid, &people, night, false, &spatial);
                 reusable.push(usize::MAX);
-                let perception =
-                    people[0].perceive_into(&grid, &people, night, false, &spatial, &mut reusable, None, 0);
+                let perception = people[0].perceive_into(
+                    &grid,
+                    &people,
+                    night,
+                    false,
+                    &spatial,
+                    &mut reusable,
+                    None,
+                    0,
+                    '.',
+                );
                 assert_eq!(perception, fresh);
                 assert!(!reusable.contains(&usize::MAX));
                 let fields: Vec<char> = perception.chars().collect();

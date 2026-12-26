@@ -8,15 +8,27 @@ pub type QRow = Vec<(u16, f32)>;
 
 /// A coarser view of a real perception, retaining needs, nearby resources,
 /// infection and hazards while ignoring less relevant social/detail changes.
-/// The reserved prefix cannot occur in the simulation's 21-byte state keys.
+/// The reserved prefix cannot occur in the simulation's state keys.
+///
+/// Keys are 22 bytes since patronage (the last byte is the lineage's social
+/// position — a bound life learns a different strategy, and a generalized
+/// row should know which). The 21-byte keys of old saves are still folded
+/// as they were, so their generalization rows keep working.
 pub(crate) fn generalization_key(perception: &str) -> Option<String> {
     let bytes = perception.as_bytes();
-    if bytes.len() != 21 || !bytes.is_ascii() {
+    if !bytes.is_ascii() {
         return None;
     }
-    let mut key = String::with_capacity(10);
+    const LONG: [usize; 10] = [0, 1, 2, 3, 6, 12, 13, 19, 20, 21];
+    const SHORT: [usize; 9] = [0, 1, 2, 3, 6, 12, 13, 19, 20];
+    let indices: &[usize] = match bytes.len() {
+        22 => &LONG,
+        21 => &SHORT,
+        _ => return None,
+    };
+    let mut key = String::with_capacity(11);
     key.push('~');
-    for i in [0, 1, 2, 3, 6, 12, 13, 19, 20] {
+    for &i in indices {
         key.push(bytes[i] as char);
     }
     Some(key)
