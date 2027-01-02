@@ -176,7 +176,14 @@ export default defineConfig({
   // there. Desktop loads index.html over file://, where absolute paths
   // resolve to filesystem root — so the desktop build flips to relative
   // via VITE_DESKTOP=1 (set by desktop/package.json's build:renderer).
-  base: process.env.VITE_DESKTOP === '1' ? './' : '/',
+  // A project Pages site (GitHub Pages) serves under a sub-path: the
+  // build is rooted there via VITE_BASE, and the workflow sets it. The
+  // Cloudflare Pages host serves at /, so no VITE_BASE there (the root
+  // build stays exactly as it was).
+  base:
+    process.env.VITE_DESKTOP === '1'
+      ? './'
+      : process.env.VITE_BASE || '/',
 
   build: {
     chunkSizeWarningLimit: 400,

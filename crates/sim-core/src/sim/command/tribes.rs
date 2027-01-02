@@ -1,35 +1,13 @@
 use super::*;
 use crate::math::DetMath;
-use crate::sim::war::warfare::Campaign as _;
 
 impl Simulation {
-    /// Sets two tribes at war: the one nearest (x, y) and the one nearest `foe`, or the next nearest without it.
-    pub(super) fn cmd_war(&mut self, x: f32, y: f32, foe: Option<[f32; 2]>) -> bool {
-        let near = self.tribes_by_distance(x, y);
-        let Some(a) = near.first().cloned() else {
-            return false;
-        };
-        let others = foe.map_or(near, |[fx, fy]| self.tribes_by_distance(fx, fy));
-        let Some(b) = others.into_iter().find(|lid| *lid != a) else {
-            return false;
-        };
-        self.set_tribes_relation(&a, &b, -1.0);
-        self.stir_war(&a, &b);
-        true
+    pub(super) fn cmd_war(&mut self, x: f32, y: f32) -> bool {
+        self.set_nearest_tribes_relation(x, y, -1.0)
     }
 
-    /// Makes peace between the tribe nearest (x, y) and the one it is at war with, or the next nearest when it is
-    /// not at war.
     pub(super) fn cmd_peace(&mut self, x: f32, y: f32) -> bool {
-        let near = self.tribes_by_distance(x, y);
-        let [a, next, ..] = near.as_slice() else {
-            return false;
-        };
-        let b = self.enemy_of(a).filter(|e| near.contains(e));
-        let (a, b) = (a.clone(), b.unwrap_or_else(|| next.clone()));
-        self.reconcile(&a, &b);
-        self.set_tribes_relation(&a, &b, 1.0);
-        true
+        self.set_nearest_tribes_relation(x, y, 1.0)
     }
 
     pub(super) fn cmd_rename_tribe(&mut self, lineage: String, name: String) -> bool {
@@ -75,12 +53,13 @@ impl Simulation {
             self.launch_lineage_expedition(&lineage);
         }
         self.start_strategy_objective(&lineage, &strategy, expires_at);
-        self.tribes.plan(lineage, (strategy, expires_at));
+        self.lineage_strategies.insert(lineage, (strategy, expires_at));
         true
     }
 
-    /// The living tribes, nearest to (x, y) first.
-    fn tribes_by_distance(&self, x: f32, y: f32) -> Vec<String> {
+    /// Sets how the two lineages nearest (x, y) feel about each other:
+    /// -1 is war, +1 is friendship. Fails unless two tribes are around.
+    pub(super) fn set_nearest_tribes_relation(&mut self, x: f32, y: f32, attitude: f32) -> bool {
         let mut by_lineage: Vec<(String, f32)> = Vec::new();
         for o in self
             .organisms
@@ -94,32 +73,31 @@ impl Simulation {
             }
         }
         by_lineage.sort_by(|a, b| a.1.total_cmp(&b.1));
-        by_lineage.into_iter().map(|(lid, _)| lid).collect()
-    }
-
-    /// Sets how everyone of two tribes feels about the other (-1 hatred, +1 friendship), and tells of it.
-    fn set_tribes_relation(&mut self, a: &str, b: &str, attitude: f32) {
+        let [(a, _), (b, _), ..] = by_lineage.as_slice() else {
+            return false;
+        };
+        let (a, b) = (a.clone(), b.clone());
         for o in self.organisms.iter_mut().filter(|o| o.alive) {
-            if o.lineage_id == *a {
-                o.conflict.feel(b.to_string().into(), attitude);
-            } else if o.lineage_id == *b {
-                o.conflict.feel(a.to_string().into(), attitude);
+            if o.lineage_id == a {
+                o.lineage_attitudes.insert(b.clone().into(), attitude);
+            } else if o.lineage_id == b {
+                o.lineage_attitudes.insert(a.clone().into(), attitude);
             }
         }
         let name = |lid: &str| {
-            self.tribes
-                .names()
+            self.lineage_names
                 .get(lid)
                 .cloned()
                 .unwrap_or_else(|| lid.to_string())
         };
-        let (an, bn) = (name(a), name(b));
+        let (an, bn) = (name(&a), name(&b));
         let (kind, detail) = if attitude < 0.0 {
             ("war", format!("{an} and {bn} turned on each other"))
         } else {
             ("peace", format!("{an} and {bn} made peace"))
         };
         push_event(&mut self.events, self.tick_count, kind, "the gods", &detail);
+        true
     }
 
     /// Lineage of the closest living person within `radius`, if any.
@@ -166,9 +144,20 @@ impl Simulation {
         if !organism.alive || (self.tick_count < organism.directive_until && !organism.directive.is_empty()) {
             return;
         }
+        // A fighter on the road to a live battle keeps their march free of
+        // the day's guidance: the collective mind moves the raid bar (see
+        // `civ::society::mindnet`), it must not also rewrite the orders of
+        // the people already marching (mirrors the intent-level rule in
+        // `organism_tick`).
+        if organism.journey.as_ref().is_some_and(|j| {
+            self.battles
+                .iter()
+                .any(|b| b.ended_tick.is_none() && b.location == j.target)
+        }) {
+            return;
+        }
         let Some((strategy, expires_at)) = self
-            .tribes
-            .strategies()
+            .lineage_strategies
             .get(organism.lineage_id.as_str())
             .filter(|(_, expires_at)| *expires_at > self.tick_count)
             .cloned()

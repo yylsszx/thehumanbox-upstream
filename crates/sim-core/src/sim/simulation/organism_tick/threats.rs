@@ -6,7 +6,7 @@ impl Simulation {
         &mut self,
         f: &mut OrgFrame<'_>,
         look: &super::observe::SenseLook,
-        crowd: Option<crate::sim::people::wander::KinCrowd>,
+        crowd: Option<crate::sim::agents::wander::KinCrowd>,
     ) {
         let idx = f.idx;
         let lineage_members = &mut *f.lineage_members;
@@ -38,6 +38,7 @@ impl Simulation {
                     perception_buf,
                     hot,
                     idx,
+                    self.patronage_char(&self.organisms[idx].lineage_id),
                 )
             }
         };
